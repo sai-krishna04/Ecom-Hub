@@ -5,8 +5,12 @@
 
 pub mod get_orders_by_date_range;
 pub mod get_orders_by_order_id;
+pub mod shopify_connection;
 
-use axum::{Router, middleware, routing::get};
+use axum::{
+    Router, middleware,
+    routing::{get, post},
+};
 
 use crate::{auth, marketplace::Source, state::AppState};
 
@@ -35,5 +39,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/info", get(crate::api_info))
         .route("/orders", get(get_orders_by_date_range::handler))
         .route("/orders/{order_id}", get(get_orders_by_order_id::handler))
+        .route("/shopify/connect", post(shopify_connection::connect))
+        .route("/shopify/status", get(shopify_connection::status))
         .route_layer(middleware::from_fn_with_state(state, auth::require_auth))
 }

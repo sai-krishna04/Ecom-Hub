@@ -1,0 +1,116 @@
+[
+  {
+    "id": "gid://shopify/Order/5550001001",
+    "name": "#1001",
+    "createdAt": "2026-11-20T06:15:00Z",
+    "updatedAt": "2026-11-21T09:30:00Z",
+    "cancelledAt": null,
+    "displayFinancialStatus": "PAID",
+    "displayFulfillmentStatus": "FULFILLED",
+    "customer": { "displayName": "Meera Kumar" },
+    "shippingAddress": { "name": "Asha Kumar", "city": "Bengaluru", "province": "Karnataka", "zip": "560001", "countryCodeV2": "IN" },
+    "currencyCode": "INR",
+    "subtotalPriceSet": { "shopMoney": { "amount": "1398.00", "currencyCode": "INR" } },
+    "totalDiscountsSet": { "shopMoney": { "amount": "0.00", "currencyCode": "INR" } },
+    "totalShippingPriceSet": { "shopMoney": { "amount": "80.00", "currencyCode": "INR" } },
+    "totalTaxSet": { "shopMoney": { "amount": "70.00", "currencyCode": "INR" } },
+    "totalPriceSet": { "shopMoney": { "amount": "1548.00", "currencyCode": "INR" } },
+    "lineItems": {
+      "nodes": [
+        {
+          "id": "gid://shopify/LineItem/7770001",
+          "name": "Classic T-Shirt - Black / M",
+          "sku": "ESD-TSHIRT-BLK-M",
+          "quantity": 2,
+          "currentQuantity": 2,
+          "originalUnitPriceSet": { "shopMoney": { "amount": "699.00", "currencyCode": "INR" } }
+        }
+      ],
+      "pageInfo": { "hasNextPage": false }
+    },
+    "fulfillments": [
+      {
+        "id": "gid://shopify/Fulfillment/8880001",
+        "status": "SUCCESS",
+        "createdAt": "2026-11-21T10:30:00+05:30",
+        "trackingInfo": [{ "company": "Delhivery", "number": "DL123456789IN" }],
+        "location": {
+          "id": "gid://shopify/Location/7770001",
+          "name": "Tirupur Warehouse",
+          "address": { "city": "Tirupur", "province": "Tamil Nadu", "zip": "641604", "countryCode": "IN" }
+        }
+      },
+      {
+        "id": "gid://shopify/Fulfillment/8880000",
+        "status": "CANCELLED",
+        "createdAt": "2026-11-21T09:00:00+05:30",
+        "trackingInfo": [],
+        "location": { "id": "gid://shopify/Location/1", "name": "Old Store", "address": {} }
+      }
+    ]
+  },
+  {
+    "id": "gid://shopify/Order/5550001002",
+    "name": "#1002",
+    "createdAt": "2026-11-21T11:45:10Z",
+    "updatedAt": "2026-11-21T11:45:12Z",
+    "cancelledAt": null,
+    "displayFinancialStatus": "PENDING",
+    "displayFulfillmentStatus": "UNFULFILLED",
+    "currencyCode": "INR",
+    "subtotalPriceSet": { "shopMoney": { "amount": "2148.00", "currencyCode": "INR" } },
+    "totalDiscountsSet": { "shopMoney": { "amount": "150.00", "currencyCode": "INR" } },
+    "totalShippingPriceSet": { "shopMoney": { "amount": "0.00", "currencyCode": "INR" } },
+    "totalTaxSet": { "shopMoney": { "amount": "107.40", "currencyCode": "INR" } },
+    "totalPriceSet": { "shopMoney": { "amount": "2255.40", "currencyCode": "INR" } },
+    "lineItems": {
+      "nodes": [
+        {
+          "id": "gid://shopify/LineItem/7770002",
+          "name": "Track Pants - Navy / L",
+          "sku": "ESD-TRACK-NVY-L",
+          "quantity": 1,
+          "currentQuantity": 1,
+          "originalUnitPriceSet": { "shopMoney": { "amount": "1299.00", "currencyCode": "INR" } }
+        },
+        {
+          "id": "gid://shopify/LineItem/7770003",
+          "name": "Gift Wrap",
+          "sku": "",
+          "quantity": 1,
+          "currentQuantity": 0,
+          "originalUnitPriceSet": { "shopMoney": { "amount": "999.00", "currencyCode": "INR" } }
+        }
+      ],
+      "pageInfo": { "hasNextPage": false }
+    }
+  },
+  {
+    "id": "gid://shopify/Order/5550001003",
+    "name": "#1003",
+    "createdAt": "2026-11-22T08:05:00Z",
+    "updatedAt": "2026-11-22T10:00:00Z",
+    "cancelledAt": "2026-11-22T10:00:00Z",
+    "displayFinancialStatus": "REFUNDED",
+    "displayFulfillmentStatus": "UNFULFILLED",
+    "currencyCode": "INR",
+    "subtotalPriceSet": { "shopMoney": { "amount": "499.00", "currencyCode": "INR" } },
+    "totalDiscountsSet": { "shopMoney": { "amount": "0.00", "currencyCode": "INR" } },
+    "totalShippingPriceSet": { "shopMoney": { "amount": "50.00", "currencyCode": "INR" } },
+    "totalTaxSet": { "shopMoney": { "amount": "24.95", "currencyCode": "INR" } },
+    "totalPriceSet": { "shopMoney": { "amount": "573.95", "currencyCode": "INR" } },
+    "lineItems": {
+      "nodes": [
+        {
+          "id": "gid://shopify/LineItem/7770004",
+          "name": "Sports Cap - Grey",
+          "sku": "ESD-CAP-GRY",
+          "quantity": 1,
+          "currentQuantity": 1,
+          "originalUnitPriceSet": { "shopMoney": { "amount": "499.00", "currencyCode": "INR" } }
+        }
+      ],
+      "pageInfo": { "hasNextPage": false }
+    }
+  }
+]

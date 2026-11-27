@@ -18,6 +18,28 @@ pub struct AppConfig {
     pub amazon_api_url: Option<String>,
     pub flipkart_api_url: String,
     pub shopify_api_url: Option<String>,
+    /// Our Shopify app, which sellers authorize; `None` until it is configured.
+    pub shopify_app: Option<ShopifyApp>,
+    /// `true`: talk to the built-in stand-in for Shopify (mock orders)
+    /// instead of Shopify itself.
+    pub shopify_mock: bool,
+    /// Where this server reaches its own stand-in; set only in mock mode.
+    pub shopify_mock_url: Option<String>,
+}
+
+/// The Shopify app's own credentials and addresses, from the Shopify Dev
+/// Dashboard. One app serves every seller; each store's tokens are in the
+/// database.
+pub struct ShopifyApp {
+    pub client_id: String,
+    pub client_secret: String,
+    /// Public address of this server, e.g. https://essdeeoms.ngrok-free.app
+    pub app_url: String,
+    /// Where Shopify sends the seller after approval. Must be listed, exactly,
+    /// among the app's redirect URLs in the Dev Dashboard.
+    pub redirect_url: String,
+    /// Comma-separated access scopes to ask for.
+    pub scopes: String,
 }
 
 impl AppConfig {
@@ -28,17 +50,24 @@ impl AppConfig {
             .parse::<u16>()
             .expect("APP_PORT must be a number between 0 and 65535");
 
+        let server_host = env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let shopify_mock = flag("SHOPIFY_MOCK");
+        // This server's own address, as seen from this machine.
+        let local_url = match server_host.as_str() {
+            "0.0.0.0" | "::" => format!("http://127.0.0.1:{server_port}"),
+            host => format!("http://{host}:{server_port}"),
+        };
+
         Self {
             app_name: env::var("APP_NAME").unwrap_or_else(|_| "Marketplace Middleware".to_string()),
             environment: env::var("APP_ENV").unwrap_or_else(|_| "development".to_string()),
-            server_host: env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
+            server_host,
             server_port,
             // Required, no default: it contains the database password.
             database_url: env::var("DATABASE_URL")
                 .expect("DATABASE_URL must be set (see .env.example)"),
             credential_key: credential_key(),
-            amazon_sandbox: env::var("AMAZON_SANDBOX")
-                .is_ok_and(|value| matches!(value.trim(), "true" | "1" | "yes")),
+            amazon_sandbox: flag("AMAZON_SANDBOX"),
             amazon_token_url: env::var("AMAZON_TOKEN_URL")
                 .unwrap_or_else(|_| "https://api.amazon.com/auth/o2/token".to_string()),
             // Unset: the host is chosen by the seller's region.
@@ -47,8 +76,53 @@ impl AppConfig {
                 .unwrap_or_else(|| "https://api.flipkart.net".to_string()),
             // Unset: the host is the seller's own shop domain.
             shopify_api_url: optional_url("SHOPIFY_API_URL"),
+            shopify_app: shopify_app(shopify_mock, &local_url),
+            shopify_mock,
+            shopify_mock_url: shopify_mock.then(|| format!("{local_url}/mock/shopify")),
         }
     }
+}
+
+/// The Shopify app settings, if the client ID, client secret and app URL are
+/// all set. In mock mode missing values get stand-ins, so the mock works
+/// before real credentials exist.
+fn shopify_app(mock: bool, local_url: &str) -> Option<ShopifyApp> {
+    let stand_in = |value: &str| mock.then(|| value.to_string());
+    // In mock mode the real client ID and secret are never used: they would
+    // be sent to the mock, and the mock would sign with the real secret.
+    let (client_id, client_secret) = if mock {
+        (
+            "mock-client-id".to_string(),
+            "mock-client-secret".to_string(),
+        )
+    } else {
+        (
+            optional("SHOPIFY_CLIENT_ID")?,
+            optional("SHOPIFY_CLIENT_SECRET")?,
+        )
+    };
+    let app_url = optional_url("SHOPIFY_APP_URL").or_else(|| stand_in(local_url))?;
+    let redirect_url = optional_url("SHOPIFY_REDIRECT_URL")
+        .unwrap_or_else(|| format!("{app_url}/auth/shopify/callback"));
+    Some(ShopifyApp {
+        client_id,
+        client_secret,
+        app_url,
+        redirect_url,
+        scopes: optional("SHOPIFY_SCOPES").unwrap_or_else(|| "read_orders".to_string()),
+    })
+}
+
+/// `true` if the variable is set to true, 1 or yes.
+fn flag(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| matches!(value.trim(), "true" | "1" | "yes"))
+}
+
+/// A value from the environment; `None` if unset or empty.
+fn optional(name: &str) -> Option<String> {
+    let value = env::var(name).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// CREDENTIAL_KEY: 32 random bytes written as 64 hex characters.

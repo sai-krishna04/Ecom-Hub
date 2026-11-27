@@ -8,10 +8,13 @@
 //! 2. No credentials stored yet  -> "not connected" error.
 //! 3. Credentials stored         -> get an access token and call the real API.
 //!
-//! Orders are returned in the marketplace's own format, unchanged.
+//! The modules fetch orders in each marketplace's own format; `Marketplace`
+//! converts them to the common OMS format (`order`) with each marketplace's
+//! `convert` module, so every answer has the same shape.
 
 pub mod amazon;
 pub mod flipkart;
+pub mod order;
 pub mod shopify;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
@@ -81,7 +84,7 @@ impl Marketplace {
         from_date: NaiveDate,
         to_date: NaiveDate,
     ) -> Result<OrderList, ApiError> {
-        match self {
+        let mut list = match self {
             Self::Amazon => amazon::orders_by_date_range(state, user_id, from_date, to_date).await,
             Self::Flipkart => {
                 flipkart::orders_by_date_range(state, user_id, from_date, to_date).await
@@ -89,7 +92,27 @@ impl Marketplace {
             Self::Shopify => {
                 shopify::orders_by_date_range(state, user_id, from_date, to_date).await
             }
-        }
+        }?;
+        list.orders = match self {
+            Self::Amazon => list
+                .orders
+                .iter()
+                .map(amazon::convert::to_common)
+                .map(json)
+                .collect(),
+            // Shipments, grouped into orders.
+            Self::Flipkart => flipkart::convert::to_common(&list.orders)
+                .into_iter()
+                .map(json)
+                .collect(),
+            Self::Shopify => list
+                .orders
+                .iter()
+                .map(shopify::convert::to_common)
+                .map(json)
+                .collect(),
+        };
+        Ok(list)
     }
 
     /// One order of one user, looked up by the marketplace's order ID.
@@ -99,12 +122,31 @@ impl Marketplace {
         user_id: &str,
         order_id: &str,
     ) -> Result<OrderLookup, ApiError> {
-        match self {
+        let mut lookup = match self {
             Self::Amazon => amazon::order_by_id(state, user_id, order_id).await,
             Self::Flipkart => flipkart::order_by_id(state, user_id, order_id).await,
             Self::Shopify => shopify::order_by_id(state, user_id, order_id).await,
-        }
+        }?;
+        lookup.order = lookup.order.and_then(|raw| match self {
+            Self::Amazon => Some(json(amazon::convert::to_common(&raw))),
+            // { orderId, shipments: [...] }: the order this ID names.
+            Self::Flipkart => {
+                let shipments = raw["shipments"].as_array().cloned().unwrap_or_default();
+                let mut orders = flipkart::convert::to_common(&shipments);
+                let wanted = orders.iter().position(|order| order.order_id == order_id);
+                wanted
+                    .or((!orders.is_empty()).then_some(0))
+                    .map(|index| json(orders.swap_remove(index)))
+            }
+            Self::Shopify => Some(json(shopify::convert::to_common(&raw))),
+        });
+        Ok(lookup)
     }
+}
+
+/// A common order as the JSON the API sends.
+fn json(order: order::CommonOrder) -> Value {
+    serde_json::to_value(order).expect("a common order is plain data")
 }
 
 // ---------------------------------------------------------------------------
