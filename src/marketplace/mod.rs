@@ -14,14 +14,16 @@
 
 pub mod amazon;
 pub mod flipkart;
+pub mod http;
 pub mod order;
 pub mod shopify;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
-use reqwest::{RequestBuilder, StatusCode};
 use serde_json::Value;
 
 use crate::{error::ApiError, state::AppState};
+
+pub use http::{send, send_once};
 
 /// Where the orders in an answer came from.
 #[derive(Clone, Copy)]
@@ -184,52 +186,6 @@ fn utc_text(time: DateTime<FixedOffset>) -> String {
 // ---------------------------------------------------------------------------
 // HTTP helpers shared by the marketplace modules.
 // ---------------------------------------------------------------------------
-
-/// Send a request and return the status with the body parsed as JSON
-/// (`Value::Null` if the body is empty or not JSON).
-async fn send(marketplace: &str, request: RequestBuilder) -> Result<(StatusCode, Value), ApiError> {
-    // A failure to connect (for example a brief DNS or network drop) means
-    // the request never reached the marketplace, so it is safe to try once more.
-    let second_try = request.try_clone();
-    let mut result = request.send().await;
-    if let (Err(err), Some(second_try)) = (&result, second_try)
-        && err.is_connect()
-    {
-        tracing::warn!("{marketplace}: could not connect, trying once more");
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        result = second_try.send().await;
-    }
-
-    let response = result.map_err(|err| {
-        // `without_url`: a URL can carry identifiers we do not want in logs.
-        tracing::error!(
-            "{marketplace}: request failed: {}",
-            describe(&err.without_url())
-        );
-        upstream(marketplace, "could not reach the marketplace")
-    })?;
-    let status = response.status();
-    let text = response.text().await.map_err(|err| {
-        tracing::error!(
-            "{marketplace}: reading the response failed: {}",
-            err.without_url()
-        );
-        upstream(marketplace, "the marketplace sent an unreadable response")
-    })?;
-    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
-}
-
-/// An error with its underlying causes ("error sending request: timed out"),
-/// because the first line alone rarely says what went wrong.
-fn describe(err: &dyn std::error::Error) -> String {
-    let mut text = err.to_string();
-    let mut cause = err.source();
-    while let Some(inner) = cause {
-        text.push_str(&format!(": {inner}"));
-        cause = inner.source();
-    }
-    text
-}
 
 /// The error for a user who has stored no credentials for this marketplace.
 fn not_connected(marketplace: &str) -> ApiError {

@@ -1,0 +1,371 @@
+//! Calling a marketplace, with retries for failures that are worth a second
+//! try.
+//!
+//! ```text
+//! What went wrong              Retried?
+//! could not connect            yes: the request never reached the marketplace
+//! timed out                    yes (reads only)
+//! 429 Too Many Requests        yes (reads only), after Retry-After or 1 s, 2 s, ...
+//! 500, 502, 503, 504           yes (reads only)
+//! anything else (400, 401...)  no: it would fail the same way again; the
+//!                              marketplace modules handle 401 themselves
+//! ```
+//!
+//! Every attempt together stays within a time budget, so a caller such as
+//! Frappe (which waits 30 s by default) gets an answer in time. When the
+//! retries run out, the answer is a plain message ("Amazon is busy ...")
+//! instead of the raw status.
+
+use std::time::{Duration, Instant};
+
+use reqwest::{RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
+use serde_json::Value;
+
+use super::upstream;
+use crate::error::ApiError;
+
+/// How hard to try.
+#[derive(Clone, Copy, Debug)]
+pub struct Retry {
+    /// Attempts in all, the first one included.
+    pub attempts: u32,
+    /// The wait before the second attempt; it doubles for each one after.
+    pub first_delay: Duration,
+    /// All attempts and waits together end within this.
+    pub budget: Duration,
+    /// The most one attempt may take.
+    pub attempt_timeout: Duration,
+    /// Retry timeouts, 429 and 5xx. Off for requests that must not run
+    /// twice once they reached the marketplace.
+    pub responses: bool,
+}
+
+/// For reading orders: repeating a read changes nothing.
+pub const READS: Retry = Retry {
+    attempts: 3,
+    first_delay: Duration::from_secs(1),
+    budget: Duration::from_secs(25),
+    attempt_timeout: Duration::from_secs(15),
+    responses: true,
+};
+
+/// For requests that must not be repeated once they reached the
+/// marketplace, such as exchanging a one-time code or a rotating refresh
+/// token: only a failure to connect is retried.
+pub const ONCE: Retry = Retry {
+    attempts: 2,
+    first_delay: Duration::from_secs(1),
+    budget: Duration::from_secs(25),
+    attempt_timeout: Duration::from_secs(30),
+    responses: false,
+};
+
+/// Send a read request (see `READS`) and return the status with the body
+/// parsed as JSON (`Value::Null` if the body is empty or not JSON).
+pub async fn send(
+    marketplace: &str,
+    request: RequestBuilder,
+) -> Result<(StatusCode, Value), ApiError> {
+    send_with(marketplace, request, READS).await
+}
+
+/// Send a request that must not run twice (see `ONCE`).
+pub async fn send_once(
+    marketplace: &str,
+    request: RequestBuilder,
+) -> Result<(StatusCode, Value), ApiError> {
+    send_with(marketplace, request, ONCE).await
+}
+
+pub async fn send_with(
+    marketplace: &str,
+    request: RequestBuilder,
+    retry: Retry,
+) -> Result<(StatusCode, Value), ApiError> {
+    let start = Instant::now();
+    let mut attempt = 1;
+    let mut original = Some(request);
+    loop {
+        // A request whose body cannot be copied can only be sent once.
+        let request = original.take().expect("kept for every repeat");
+        let (this, can_repeat) = match request.try_clone() {
+            Some(copy) => {
+                original = Some(request);
+                (copy, true)
+            }
+            None => (request, false),
+        };
+        let left = retry.budget.saturating_sub(start.elapsed());
+        let this = if retry.responses {
+            this.timeout(retry.attempt_timeout.min(left))
+        } else {
+            this
+        };
+        let more = can_repeat && attempt < retry.attempts;
+        let wait = backoff(retry, attempt);
+        let fits = |wait: Duration| start.elapsed() + wait < retry.budget;
+
+        match this.send().await {
+            Err(err) => {
+                let again = more
+                    && fits(wait)
+                    && (err.is_connect() || (retry.responses && err.is_timeout()));
+                if again {
+                    let why = if err.is_connect() {
+                        "could not connect"
+                    } else {
+                        "timed out"
+                    };
+                    warn(marketplace, why, wait, attempt, retry.attempts);
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
+                    continue;
+                }
+                let timed_out = err.is_timeout();
+                // `without_url`: a URL can carry identifiers we do not want in logs.
+                tracing::error!(
+                    "{marketplace}: request failed: {}",
+                    describe(&err.without_url())
+                );
+                let message = if timed_out {
+                    "did not answer in time; try again in a minute"
+                } else {
+                    "could not reach the marketplace"
+                };
+                return Err(upstream(marketplace, message));
+            }
+            Ok(response) => {
+                let status = response.status();
+                if retry.responses && worth_retrying(status) {
+                    // The marketplace may say how long to wait.
+                    let asked = retry_after(&response);
+                    let wait = asked.unwrap_or(wait);
+                    if more && fits(wait) {
+                        warn(marketplace, status.as_str(), wait, attempt, retry.attempts);
+                        tokio::time::sleep(wait).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    tracing::error!("{marketplace}: HTTP {status} after {attempt} attempt(s)");
+                    return Err(upstream(marketplace, gave_up(status, asked)));
+                }
+                return Ok((status, body(marketplace, response).await?));
+            }
+        }
+    }
+}
+
+fn worth_retrying(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// 1 s, 2 s, 4 s, ... (with `first_delay` 1 s).
+fn backoff(retry: Retry, attempt: u32) -> Duration {
+    retry.first_delay * 2u32.saturating_pow(attempt.saturating_sub(1))
+}
+
+/// `Retry-After` in seconds, if the marketplace sent one. (The HTTP-date
+/// form is rare from APIs and is ignored.)
+fn retry_after(response: &Response) -> Option<Duration> {
+    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
+    let seconds: f64 = value.trim().parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+}
+
+fn gave_up(status: StatusCode, asked: Option<Duration>) -> String {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let seconds = asked.map_or(60, |wait| wait.as_secs().max(1));
+        format!(
+            "too many requests for now (the marketplace limits how often orders can be \
+             fetched); try again in about {seconds} seconds"
+        )
+    } else {
+        format!(
+            "the marketplace is having a temporary problem (HTTP {}); try again in a minute",
+            status.as_u16()
+        )
+    }
+}
+
+fn warn(marketplace: &str, why: &str, wait: Duration, attempt: u32, attempts: u32) {
+    tracing::warn!(
+        "{marketplace}: {why}; trying again in {:.1}s (attempt {} of {attempts})",
+        wait.as_secs_f64(),
+        attempt + 1
+    );
+}
+
+async fn body(marketplace: &str, response: Response) -> Result<Value, ApiError> {
+    let text = response.text().await.map_err(|err| {
+        tracing::error!(
+            "{marketplace}: reading the response failed: {}",
+            err.without_url()
+        );
+        upstream(marketplace, "the marketplace sent an unreadable response")
+    })?;
+    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// An error with its underlying causes ("error sending request: timed out"),
+/// because the first line alone rarely says what went wrong.
+fn describe(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut cause = err.source();
+    while let Some(inner) = cause {
+        text.push_str(&format!(": {inner}"));
+        cause = inner.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    use axum::{Json, Router, http::HeaderMap, routing::get};
+    use serde_json::json;
+
+    use super::*;
+
+    /// Quick enough for tests.
+    const FAST: Retry = Retry {
+        attempts: 3,
+        first_delay: Duration::from_millis(10),
+        budget: Duration::from_secs(3),
+        attempt_timeout: Duration::from_millis(300),
+        responses: true,
+    };
+
+    /// A server that answers `failures` times with `status` (and the given
+    /// headers), then with 200 `{"ok": true}`. Returns its address and the
+    /// number of requests it got.
+    async fn flaky(
+        status: StatusCode,
+        failures: u32,
+        headers: &'static [(&'static str, &'static str)],
+    ) -> (String, Arc<AtomicU32>) {
+        let hits = Arc::new(AtomicU32::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let counter = counter.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let mut map = HeaderMap::new();
+                    if n < failures {
+                        for (name, value) in headers {
+                            map.insert(*name, value.parse().unwrap());
+                        }
+                        (status, map, Json(json!({ "error": "busy" })))
+                    } else {
+                        (StatusCode::OK, map, Json(json!({ "ok": true })))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/"), hits)
+    }
+
+    #[tokio::test]
+    async fn a_busy_marketplace_is_tried_again() {
+        let (url, hits) = flaky(StatusCode::SERVICE_UNAVAILABLE, 2, &[]).await;
+        let request = reqwest::Client::new().get(&url);
+        let (status, body) = send_with("test", request, FAST).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_waits_as_asked() {
+        let (url, hits) = flaky(StatusCode::TOO_MANY_REQUESTS, 1, &[("retry-after", "0.2")]).await;
+        let started = Instant::now();
+        let request = reqwest::Client::new().get(&url);
+        let (status, _) = send_with("test", request, FAST).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn giving_up_says_why_in_plain_words() {
+        let (url, hits) = flaky(StatusCode::BAD_GATEWAY, 10, &[]).await;
+        let request = reqwest::Client::new().get(&url);
+        let err = send_with("test", request, FAST).await.unwrap_err();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(format!("{err:?}").contains("temporary problem (HTTP 502)"));
+
+        // Asked to wait longer than the budget allows: no wait, a clear answer.
+        let (url, hits) = flaky(StatusCode::TOO_MANY_REQUESTS, 10, &[("retry-after", "120")]).await;
+        let request = reqwest::Client::new().get(&url);
+        let err = send_with("test", request, FAST).await.unwrap_err();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(format!("{err:?}").contains("try again in about 120 seconds"));
+    }
+
+    #[tokio::test]
+    async fn other_answers_are_returned_as_they_are() {
+        // A 400 or 404 would fail the same way again.
+        let (url, hits) = flaky(StatusCode::BAD_REQUEST, 10, &[]).await;
+        let request = reqwest::Client::new().get(&url);
+        let (status, body) = send_with("test", request, FAST).await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "busy");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn requests_that_must_not_repeat_are_sent_once() {
+        let (url, hits) = flaky(StatusCode::SERVICE_UNAVAILABLE, 10, &[]).await;
+        let request = reqwest::Client::new().get(&url);
+        let once = Retry {
+            first_delay: Duration::from_millis(10),
+            ..ONCE
+        };
+        let (status, _) = send_with("test", request, once).await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_tried_again_then_reported() {
+        // Nothing listens on port 9 (discard) here.
+        let request = reqwest::Client::new().get("http://127.0.0.1:9/");
+        let started = Instant::now();
+        let err = send_with("test", request, FAST).await.unwrap_err();
+        assert!(format!("{err:?}").contains("could not reach the marketplace"));
+        // Two waits: 10 ms and 20 ms.
+        assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_counts_as_a_timeout() {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                "late"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = reqwest::Client::new().get(format!("http://{addr}/"));
+        let err = send_with("test", request, FAST).await.unwrap_err();
+        assert!(format!("{err:?}").contains("did not answer in time"));
+    }
+}

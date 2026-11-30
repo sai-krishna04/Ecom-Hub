@@ -56,7 +56,7 @@ use crate::{
     config::{AppConfig, ShopifyApp},
     crypto,
     error::ApiError,
-    marketplace::{send, upstream},
+    marketplace::{send_once, upstream},
     state::AppState,
 };
 
@@ -639,7 +639,9 @@ pub async fn request_token(
         // Shorter than the client's 30 s: a refresh waits on this.
         .timeout(Duration::from_secs(15))
         .form(form);
-    let (status, body) = send(NAME, request).await.map_err(TokenError::Failed)?;
+    // Never repeated once it reached Shopify: a one-time code or a rotating
+    // refresh token would be spent by the first attempt.
+    let (status, body) = send_once(NAME, request).await.map_err(TokenError::Failed)?;
 
     if let Some(access_token) = body["access_token"]
         .as_str()
