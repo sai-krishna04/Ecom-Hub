@@ -40,18 +40,20 @@ const NAME: &str = "amazon";
 /// minutes, so one request never fetches more than 20 pages (2000 orders).
 const MAX_PAGES: usize = 20;
 
-/// Extra parts of an order to ask for, most first. BUYER gives the buyer's
-/// name, RECIPIENT the delivery address (only the name, town, state, postcode
-/// and country are kept), PACKAGES the parcels with the address each left
-/// from.
+/// Extra parts of an order to ask for, most first: every part Amazon offers.
+/// BUYER gives the buyer's name and (masked) e-mail, RECIPIENT the delivery
+/// address, TAX the buyer's tax registration, PAYMENT payment and financing
+/// details; PACKAGES the parcels, PROCEEDS / EXPENSE / PROMOTION the money,
+/// CANCELLATION why an order was cancelled.
 ///
-/// Amazon treats buyer and recipient as personal data and may refuse them to
-/// an app without the restricted role. Each refusal (400 or 403) moves one
-/// step down and asks again; a refusal of the last step is a real error.
+/// Amazon treats buyer, recipient, tax and payment as personal data and may
+/// refuse them to an app without the restricted role. Each refusal (400 or
+/// 403) moves one step down and asks again; a refusal of the last step is a
+/// real error.
 const INCLUDED_DATA_STEPS: [&str; 3] = [
-    "BUYER,RECIPIENT,FULFILLMENT,PROCEEDS,PACKAGES",
-    "RECIPIENT,FULFILLMENT,PROCEEDS,PACKAGES",
-    "FULFILLMENT,PROCEEDS,PACKAGES",
+    "BUYER,RECIPIENT,TAX,PAYMENT,FULFILLMENT,PROCEEDS,EXPENSE,PROMOTION,CANCELLATION,PACKAGES",
+    "RECIPIENT,FULFILLMENT,PROCEEDS,EXPENSE,PROMOTION,CANCELLATION,PACKAGES",
+    "FULFILLMENT,PROCEEDS,EXPENSE,PROMOTION,CANCELLATION,PACKAGES",
 ];
 const INCLUDED_DATA: &str = INCLUDED_DATA_STEPS[0];
 

@@ -23,8 +23,11 @@
 //! Then, for addresses: GET /sellers/v3/shipments/{id},{id},...  (25 at a time)
 //!   -> per shipment: deliveryAddress, sellerAddress, buyerDetails,
 //!      subShipments (courier and tracking), ...
-//!   Each entry is attached to its shipment as `details`. If this call fails,
-//!   the orders are still answered, without addresses.
+//!   Each entry is attached to its shipment as `details`.
+//! And invoices:   GET /sellers/v3/shipments/{id},{id},.../invoices  (JSON)
+//!   -> invoice number and date, per-item invoice amount and GST rates;
+//!   attached to each shipment as `invoice`.
+//!   If either call fails, the orders are still answered without that part.
 //! ```
 
 pub mod convert;
@@ -159,38 +162,69 @@ async fn add_details(state: &AppState, token: &str, shipments: &mut [Value]) {
             ids.push(id.to_string());
         }
     }
+    let mut details = true;
+    let mut invoices = true;
     for batch in ids.chunks(DETAILS_BATCH) {
-        match fetch_details(state, token, batch).await {
-            Ok(entries) => attach_details(shipments, entries),
-            Err(err) => {
-                tracing::warn!(
-                    "{NAME}: shipment details unavailable, answering without addresses: {err}"
-                );
-                return;
+        if details {
+            match fetch_details(state, token, batch, None).await {
+                Ok(entries) => attach(shipments, entries, "details"),
+                Err(err) => {
+                    tracing::warn!(
+                        "{NAME}: shipment details unavailable, answering without addresses: {err}"
+                    );
+                    details = false;
+                }
+            }
+        }
+        if invoices {
+            match fetch_details(state, token, batch, Some("invoices")).await {
+                Ok(entries) => attach(shipments, entries, "invoice"),
+                Err(err) => {
+                    tracing::warn!("{NAME}: invoices unavailable, answering without them: {err}");
+                    invoices = false;
+                }
             }
         }
     }
 }
 
+/// The details (`part` None) or another part, e.g. "invoices", of shipments.
 async fn fetch_details(
     state: &AppState,
     token: &str,
     ids: &[String],
+    part: Option<&str>,
 ) -> Result<Vec<Value>, String> {
-    let url = details_url(&state.config.flipkart_api_url, ids)?;
-    let request = state.http_client.get(url).bearer_auth(token);
+    let mut url = details_url(&state.config.flipkart_api_url, ids)?;
+    if let Some(part) = part {
+        url.path_segments_mut()
+            .map_err(|()| "the Flipkart API address cannot take a path".to_string())?
+            .push(part);
+    }
+    // The invoice call answers with a PDF unless JSON is asked for.
+    let request = state
+        .http_client
+        .get(url)
+        .bearer_auth(token)
+        .header("accept", "application/json");
     let (status, body) = send(NAME, request)
         .await
         .map_err(|err| format!("{err:?}"))?;
     if status != StatusCode::OK {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    // Documented as a list of shipments; accept a bare list as well.
-    Ok(body["shipments"]
-        .as_array()
-        .or_else(|| body.as_array())
-        .cloned()
-        .unwrap_or_default())
+    // Documented as a list under "shipments" (details) or "invoices"
+    // (sometimes a single object); accept a bare list as well.
+    let entries = ["shipments", "invoices", "invoice"]
+        .iter()
+        .find_map(|key| match &body[*key] {
+            Value::Array(list) => Some(list.clone()),
+            Value::Object(_) => Some(vec![body[*key].clone()]),
+            _ => None,
+        })
+        .or_else(|| body.as_array().cloned())
+        .unwrap_or_default();
+    Ok(entries)
 }
 
 /// `{base}/sellers/v3/shipments/{id},{id},...`. The IDs go in as one path
@@ -204,7 +238,8 @@ fn details_url(base: &str, ids: &[String]) -> Result<Url, String> {
     Ok(url)
 }
 
-fn attach_details(shipments: &mut [Value], entries: Vec<Value>) {
+/// Put each entry on the shipment with its `shipmentId`, under `key`.
+fn attach(shipments: &mut [Value], entries: Vec<Value>, key: &str) {
     for entry in entries {
         let Some(id) = entry["shipmentId"].as_str().map(str::to_string) else {
             continue;
@@ -213,7 +248,7 @@ fn attach_details(shipments: &mut [Value], entries: Vec<Value>) {
             if shipment["shipmentId"].as_str() == Some(&id)
                 && let Some(object) = shipment.as_object_mut()
             {
-                object.insert("details".to_string(), entry.clone());
+                object.insert(key.to_string(), entry.clone());
             }
         }
     }
@@ -432,12 +467,13 @@ mod tests {
     #[test]
     fn details_are_attached_to_their_shipments() {
         let mut shipments = vec![json!({ "shipmentId": "S1" }), json!({ "shipmentId": "S2" })];
-        attach_details(
+        attach(
             &mut shipments,
             vec![
                 json!({ "shipmentId": "S2", "deliveryAddress": { "city": "Chennai" } }),
                 json!({ "shipmentId": "S9" }),
             ],
+            "details",
         );
         assert!(shipments[0].get("details").is_none());
         assert_eq!(

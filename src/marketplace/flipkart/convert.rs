@@ -5,8 +5,9 @@
 //! they are grouped back into orders here; one order can span shipments.
 //!
 //! Addresses, the buyer's name and courier tracking come from Flipkart's
-//! shipment details, attached to each shipment as `details` (see the module
-//! above); without them those fields are empty.
+//! shipment details, attached to each shipment as `details`, and invoice
+//! number, date and GST rates from its invoices, attached as `invoice` (see
+//! the module above); without them those fields are empty.
 //!
 //! Prices (`priceComponents`) are in rupees. `totalPrice` is what the buyer
 //! pays for the line (customerPrice + shippingCharge). Flipkart does not
@@ -16,8 +17,8 @@ use serde_json::{Value, json};
 
 use super::NAME;
 use crate::marketplace::order::{
-    CommonOrder, CommonOrderItem, Fulfillment, Location, Place, Shipment, Status, amount, cents,
-    distinct_locations, lower, sum, text, utc,
+    Address, Attribute, CommonOrder, CommonOrderItem, Fulfillment, Invoice, Location, Shipment,
+    ShipmentItem, Status, TaxLine, amount, cents, distinct_locations, lower, money, sum, text, utc,
 };
 
 /// Group shipments into orders, in the order the orders first appear.
@@ -70,16 +71,26 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
             .iter()
             .map(|line| cents(&line["priceComponents"][field])))
     };
+    let shipping_address = shipments
+        .iter()
+        .find_map(|s| address(detail(s, "deliveryAddress")));
+    let billing_address = shipments
+        .iter()
+        .find_map(|s| address(detail(s, "billingAddress")));
+    let invoices: Vec<&Value> = shipments
+        .iter()
+        .map(|s| &s["invoice"])
+        .filter(|i| i.is_object())
+        .collect();
+    let payment_methods = distinct(lines.iter().filter_map(|line| text(&line["paymentType"])));
 
     CommonOrder {
         marketplace: NAME,
         order_id: order_id.to_string(),
-        marketplace_order_id: None,
         status,
         marketplace_status: (!statuses.is_empty()).then(|| statuses.join(", ")),
-        payment_status: None,
         payment_method: lines.iter().find_map(|line| lower(&line["paymentType"])),
-        fulfillment_status: None,
+        payment_methods,
         ordered_at: earliest(lines.iter().map(|line| utc(&line["orderDate"]))),
         updated_at: latest(shipments.iter().map(|shipment| utc(&shipment["updatedAt"]))),
         cancelled_at: if status == Status::Cancelled {
@@ -87,9 +98,14 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
         } else {
             None
         },
-        customer: shipments
-            .iter()
-            .find_map(|s| person(detail(s, "deliveryAddress")))
+        cancel_reason: if status == Status::Cancelled {
+            lines.iter().find_map(|line| cancel_reason(line))
+        } else {
+            None
+        },
+        customer: shipping_address
+            .as_ref()
+            .and_then(|a| a.name.clone())
             .or_else(|| {
                 shipments
                     .iter()
@@ -98,25 +114,30 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
         account_name: shipments
             .iter()
             .find_map(|s| person(detail(s, "buyerDetails"))),
-        ship_to: shipments.iter().find_map(ship_to),
+        // Flipkart shares the buyer's contact only for self-ship orders.
+        phone: shipping_address.as_ref().and_then(|a| a.phone.clone()),
+        ship_to: shipping_address.as_ref().and_then(Address::place),
+        shipping_address,
+        billing_address,
         // Flipkart gives each shipment the ID of the seller's warehouse.
         ship_from: distinct_locations(shipments.iter().filter_map(location)),
         currency: Some("INR".to_string()),
         subtotal: price("customerPrice"),
-        discount: None,
+        discount: sum(lines.iter().map(|line| promotion(line))),
         shipping: price("shippingCharge"),
-        tax: None,
         total: price("totalPrice"),
-        items: lines.iter().map(|line| item(line)).collect(),
+        invoice: invoices.first().map(|invoice| Invoice {
+            number: text(&invoice["InvoiceNumber"]).or_else(|| text(&invoice["invoiceNumber"])),
+            date: utc(&invoice["invoiceDate"]),
+        }),
+        items: lines.iter().map(|line| item(line, &invoices)).collect(),
         items_complete: true,
         fulfillment: Fulfillment {
             channel: Some("Flipkart".to_string()),
-            fulfilled_by: None,
-            service_level: None,
             dispatch_after: earliest(shipments.iter().map(|s| utc(&s["dispatchAfterDate"]))),
             // The earliest deadline is the one that matters.
             ship_by: earliest(shipments.iter().map(|s| utc(&s["dispatchByDate"]))),
-            deliver_by: None,
+            ..Fulfillment::default()
         },
         shipments: shipments
             .iter()
@@ -134,13 +155,69 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
                     );
                     (!statuses.is_empty()).then(|| statuses.join(", "))
                 },
-                shipped_at: None,
+                items: shipment["orderItems"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|line| ShipmentItem {
+                        item_id: text(&line["orderItemId"]),
+                        quantity: line["quantity"].as_i64(),
+                    })
+                    .collect(),
                 ship_from: location(shipment),
+                ..Shipment::default()
             })
             .collect(),
-        programs: Vec::new(),
+        attributes: shipments
+            .iter()
+            .filter(|s| s["hold"].as_bool() == Some(true))
+            .map(|s| Attribute {
+                name: "ON_HOLD".to_string(),
+                value: text(&s["shipmentId"]),
+            })
+            .collect(),
         raw: json!({ "orderId": order_id, "shipments": shipments }),
+        ..CommonOrder::default()
     }
+}
+
+/// The seller's promotion on a line: customerPrice is documented as
+/// sellingPrice minus the promotion discount. `None` if there is none.
+fn promotion(line: &Value) -> Option<i64> {
+    let prices = &line["priceComponents"];
+    let off = cents(&prices["sellingPrice"])? - cents(&prices["customerPrice"])?;
+    (off > 0).then_some(off)
+}
+
+fn cancel_reason(line: &Value) -> Option<String> {
+    match (
+        text(&line["cancellationReason"]),
+        text(&line["cancellationSubReason"]),
+    ) {
+        (Some(reason), Some(sub)) => Some(format!("{reason}: {sub}")),
+        (reason, sub) => reason.or(sub),
+    }
+}
+
+fn address(address: &Value) -> Option<Address> {
+    let found = Address {
+        name: person(address),
+        line1: text(&address["addressLine1"]),
+        line2: text(&address["addressLine2"]),
+        landmark: text(&address["landmark"]),
+        city: text(&address["city"]),
+        state: state(address),
+        state_code: text(&address["stateCode"]),
+        postal_code: text(&address["pincode"]),
+        phone: text(&address["contactNumber"]),
+        ..Address::default()
+    }
+    .known()?;
+    // Flipkart only delivers in India.
+    Some(Address {
+        country: Some("IN".to_string()),
+        ..found
+    })
 }
 
 /// The details of a shipment, with a fallback to the shipment itself in
@@ -155,21 +232,6 @@ fn detail<'a>(shipment: &'a Value, field: &str) -> &'a Value {
 /// Flipkart names the state in `state`, and also documents `stateName`.
 fn state(address: &Value) -> Option<String> {
     text(&address["state"]).or_else(|| text(&address["stateName"]))
-}
-
-fn ship_to(shipment: &Value) -> Option<Place> {
-    let address = detail(shipment, "deliveryAddress");
-    let place = Place {
-        city: text(&address["city"]),
-        state: state(address),
-        postal_code: text(&address["pincode"]),
-        country: None,
-    };
-    // Flipkart only delivers in India.
-    (place != Place::default()).then(|| Place {
-        country: Some("IN".to_string()),
-        ..place
-    })
 }
 
 /// "First Last" from Flipkart's `firstName` and `lastName`.
@@ -208,19 +270,64 @@ fn courier(shipment: &Value, field: &str) -> Option<String> {
         .find_map(|sub| text(&sub["courierDetails"]["deliveryDetails"][field]))
 }
 
-fn item(line: &Value) -> CommonOrderItem {
+fn item(line: &Value, invoices: &[&Value]) -> CommonOrderItem {
     let quantity = line["quantity"].as_i64().unwrap_or(0);
     let cancelled = text(&line["status"]).as_deref() == Some("CANCELLED");
+    let id = text(&line["orderItemId"]);
+    // This line on the shipment's invoice, if there is one.
+    let invoiced = invoices
+        .iter()
+        .flat_map(|invoice| invoice["orderItems"].as_array().into_iter().flatten())
+        .find(|entry| id.is_some() && text(&entry["orderItemId"]) == id);
+    let tax_lines = invoiced
+        .map(|entry| {
+            let details = match &entry["TaxDetails"] {
+                Value::Null => &entry["taxDetails"],
+                found => found,
+            };
+            [
+                ("CGST", "cgstRate"),
+                ("SGST", "sgstRate"),
+                ("IGST", "igstRate"),
+            ]
+            .into_iter()
+            .filter_map(|(title, field)| {
+                let rate = details[field].as_f64().filter(|rate| *rate > 0.0)?;
+                Some(TaxLine {
+                    title: Some(title.to_string()),
+                    rate_percent: Some(rate),
+                    amount: None,
+                })
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    let mut attributes = Vec::new();
+    if line["isReplacement"].as_bool() == Some(true) {
+        attributes.push(Attribute {
+            name: "REPLACEMENT".to_string(),
+            value: Some("true".to_string()),
+        });
+    }
     CommonOrderItem {
-        item_id: text(&line["orderItemId"]),
+        item_id: id,
         sku: text(&line["sku"]),
         // Not in Flipkart's documented fields, but read when sent.
         title: text(&line["title"]),
+        product_id: text(&line["fsn"]),
+        listing_id: text(&line["listingId"]),
+        hsn_code: text(&line["hsn"]),
         quantity: if cancelled { 0 } else { quantity },
         ordered_quantity: quantity,
-        unit_price: None,
-        line_total: amount(&line["priceComponents"]["totalPrice"]),
+        line_total: amount(&line["priceComponents"]["totalPrice"])
+            .or_else(|| invoiced.and_then(|entry| amount(&entry["invoiceAmount"]))),
+        discount: promotion(line).map(money),
+        shipping: amount(&line["priceComponents"]["shippingCharge"]),
+        tax_lines,
         status: text(&line["status"]),
+        cancel_reason: cancel_reason(line),
+        attributes,
+        ..CommonOrderItem::default()
     }
 }
 
@@ -402,10 +509,59 @@ mod tests {
         assert_eq!(from.state.as_deref(), Some("Tamil Nadu"));
         assert_eq!(from.postal_code.as_deref(), Some("641604"));
 
+        let address = order.shipping_address.as_ref().unwrap();
+        assert_eq!(address.name.as_deref(), Some("Priya Raman"));
+        assert_eq!(address.line1.as_deref(), Some("12 MG Road"));
+        assert_eq!(address.state_code.as_deref(), Some("KA"));
+        assert_eq!(address.country.as_deref(), Some("IN"));
+        assert_eq!(order.phone.as_deref(), Some("9999999999"));
+        assert_eq!(order.items[0].shipping.as_deref(), Some("40.00"));
+        assert_eq!(order.items[0].product_id, None);
         assert_eq!(order.shipments[0].carrier.as_deref(), Some("Ekart"));
         assert_eq!(
             order.shipments[0].tracking_number.as_deref(),
             Some("FMPC123456")
+        );
+    }
+
+    #[test]
+    fn invoices_promotions_and_cancellations() {
+        let mut shipped = shipment("S1", "OD1", "SHIPPED", 539.9);
+        shipped["orderItems"][0]["fsn"] = json!("TSHFSN123");
+        shipped["orderItems"][0]["listingId"] = json!("LSTTSH123");
+        // A seller promotion: customer price below selling price.
+        shipped["orderItems"][0]["priceComponents"]["sellingPrice"] = json!(549.9);
+        shipped["invoice"] = json!({
+            "shipmentId": "S1",
+            "invoiceDate": "2026-11-21T10:00:00+05:30",
+            "InvoiceNumber": "FAAB12345",
+            "orderItems": [{
+                "orderItemId": "S1-1",
+                "invoiceAmount": 539.9,
+                "TaxDetails": { "cgstRate": 2.5, "sgstRate": 2.5, "igstRate": 0.0 }
+            }]
+        });
+        let order = &to_common(&[shipped])[0];
+        let invoice = order.invoice.as_ref().unwrap();
+        assert_eq!(invoice.number.as_deref(), Some("FAAB12345"));
+        assert_eq!(invoice.date.as_deref(), Some("2026-11-21T04:30:00Z"));
+        let item = &order.items[0];
+        assert_eq!(item.product_id.as_deref(), Some("TSHFSN123"));
+        assert_eq!(item.listing_id.as_deref(), Some("LSTTSH123"));
+        assert_eq!(item.tax_lines.len(), 2);
+        assert_eq!(item.tax_lines[0].title.as_deref(), Some("CGST"));
+        assert_eq!(item.tax_lines[0].rate_percent, Some(2.5));
+        assert_eq!(item.discount.as_deref(), Some("50.00"));
+        assert_eq!(order.discount.as_deref(), Some("50.00"));
+        assert_eq!(order.payment_methods, ["COD"]);
+
+        let mut cancelled = shipment("S2", "OD2", "CANCELLED", 100.0);
+        cancelled["orderItems"][0]["cancellationReason"] = json!("seller_cancellation");
+        cancelled["orderItems"][0]["cancellationSubReason"] = json!("not_enough_inventory");
+        let order = &to_common(&[cancelled])[0];
+        assert_eq!(
+            order.cancel_reason.as_deref(),
+            Some("seller_cancellation: not_enough_inventory")
         );
     }
 

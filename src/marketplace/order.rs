@@ -9,12 +9,14 @@
 //! - A field the marketplace does not provide is `null` (or an empty list);
 //!   nothing is guessed.
 //! - `raw` holds the order exactly as the marketplace sent it.
+//! - Every marketplace fills the same fields, as far as it has the data; the
+//!   UI can show any order without knowing where it came from.
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct CommonOrder {
     /// "amazon", "flipkart" or "shopify".
     pub marketplace: &'static str,
@@ -34,6 +36,9 @@ pub struct CommonOrder {
     pub ordered_at: Option<String>,
     pub updated_at: Option<String>,
     pub cancelled_at: Option<String>,
+    /// When the order was archived/closed (Shopify).
+    pub closed_at: Option<String>,
+    pub cancel_reason: Option<String>,
     /// Who the order goes to: the name on the delivery address, else the
     /// buyer's. Only if the marketplace shares it.
     pub customer: Option<String>,
@@ -41,8 +46,17 @@ pub struct CommonOrder {
     /// It differs from `customer` when the order goes to someone else (a
     /// gift). Only if the marketplace shares it.
     pub account_name: Option<String>,
+    /// The buyer's e-mail. Amazon gives a masked relay address.
+    pub email: Option<String>,
+    /// The buyer's phone (or the delivery contact number).
+    pub phone: Option<String>,
+    /// The buyer's tax registration number (GSTIN, VAT ID), for business orders.
+    pub buyer_tax_id: Option<String>,
     /// Where the order goes, without street or phone.
     pub ship_to: Option<Place>,
+    /// The full delivery address.
+    pub shipping_address: Option<Address>,
+    pub billing_address: Option<Address>,
     /// Where it ships from: the seller's warehouses or store locations,
     /// several if parts ship from different places. Empty if the marketplace
     /// does not say (yet).
@@ -53,6 +67,18 @@ pub struct CommonOrder {
     pub shipping: Option<String>,
     pub tax: Option<String>,
     pub total: Option<String>,
+    /// What has been refunded so far.
+    pub refunded: Option<String>,
+    /// `true` if the item prices already include tax.
+    pub taxes_included: Option<bool>,
+    /// The payment methods used, as the marketplace names them
+    /// ("Cash on Delivery (COD)", "Razorpay", ...).
+    pub payment_methods: Vec<String>,
+    pub discounts: Vec<Discount>,
+    pub tax_lines: Vec<TaxLine>,
+    pub shipping_lines: Vec<ShippingLine>,
+    pub refunds: Vec<Refund>,
+    pub invoice: Option<Invoice>,
     pub items: Vec<CommonOrderItem>,
     /// `false` if the order has more items than were fetched.
     pub items_complete: bool,
@@ -61,16 +87,25 @@ pub struct CommonOrder {
     pub shipments: Vec<Shipment>,
     /// Marketplace programmes the order belongs to, e.g. "PRIME".
     pub programs: Vec<String>,
+    pub tags: Vec<String>,
+    /// The buyer's or seller's note on the order.
+    pub note: Option<String>,
+    /// Any other name/value details the marketplace attaches (Shopify
+    /// custom attributes, Amazon order aliases, ...).
+    pub attributes: Vec<Attribute>,
+    /// A test order, not a real sale.
+    pub test: bool,
     pub raw: Value,
 }
 
 /// Where an order stands, the same words for every marketplace.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// Not yet confirmed (for example payment pending at Amazon).
     Pending,
     /// Confirmed, nothing shipped yet.
+    #[default]
     Open,
     PartiallyFulfilled,
     /// Everything shipped or delivered.
@@ -79,21 +114,141 @@ pub enum Status {
     Returned,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct CommonOrderItem {
     pub item_id: Option<String>,
     pub sku: Option<String>,
+    /// The full name as the buyer saw it, with the variant.
     pub title: Option<String>,
+    /// The variant alone, e.g. "Black / M".
+    pub variant: Option<String>,
+    /// The marketplace's product ID (Shopify product, Flipkart FSN).
+    pub product_id: Option<String>,
+    pub variant_id: Option<String>,
+    /// The marketplace listing (Amazon ASIN, Flipkart listing ID).
+    pub listing_id: Option<String>,
+    pub vendor: Option<String>,
+    pub image_url: Option<String>,
+    /// HSN code for GST, where given.
+    pub hsn_code: Option<String>,
+    /// e.g. "New", for marketplaces that sell used items too.
+    pub condition: Option<String>,
     /// Units still on the order: refunded units and units removed by an order
     /// edit are not counted, where the marketplace says so.
     pub quantity: i64,
     /// Units originally ordered.
     pub ordered_quantity: i64,
+    /// Units already shipped, where the marketplace says.
+    pub fulfilled_quantity: Option<i64>,
     pub unit_price: Option<String>,
     /// What this line comes to.
     pub line_total: Option<String>,
+    /// Discount on this line.
+    pub discount: Option<String>,
+    /// Tax on this line.
+    pub tax: Option<String>,
+    /// Shipping charged for this line (Flipkart, Amazon).
+    pub shipping: Option<String>,
+    pub tax_lines: Vec<TaxLine>,
+    pub gift_message: Option<String>,
     /// The marketplace's status for this line, where it has one per line.
     pub status: Option<String>,
+    pub cancel_reason: Option<String>,
+    pub attributes: Vec<Attribute>,
+}
+
+/// A full postal address. Street, phone and names are personal data: they
+/// are only present where the marketplace gives them to the app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Address {
+    pub name: Option<String>,
+    pub company: Option<String>,
+    pub line1: Option<String>,
+    pub line2: Option<String>,
+    pub line3: Option<String>,
+    pub landmark: Option<String>,
+    pub district: Option<String>,
+    pub city: Option<String>,
+    pub state: Option<String>,
+    /// e.g. "TN".
+    pub state_code: Option<String>,
+    pub postal_code: Option<String>,
+    /// ISO country code, e.g. "IN".
+    pub country: Option<String>,
+    pub phone: Option<String>,
+    /// "residential" or "commercial", where the marketplace says.
+    pub kind: Option<String>,
+}
+
+impl Address {
+    /// `None` if nothing about the address is known.
+    pub fn known(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+
+    /// The town-level part, for `ship_to`.
+    pub fn place(&self) -> Option<Place> {
+        let place = Place {
+            city: self.city.clone(),
+            state: self.state.clone(),
+            postal_code: self.postal_code.clone(),
+            country: self.country.clone(),
+        };
+        (place != Place::default()).then_some(place)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Discount {
+    /// The code the buyer entered, or the promotion ID.
+    pub code: Option<String>,
+    pub title: Option<String>,
+    /// "code", "automatic", "manual", "script", "promotion".
+    pub kind: Option<String>,
+    /// A fixed amount off, where the discount is one.
+    pub amount: Option<String>,
+    /// A percentage off, where the discount is one.
+    pub percentage: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct TaxLine {
+    /// e.g. "IGST", "CGST", "VAT".
+    pub title: Option<String>,
+    /// The rate as a percentage, e.g. 5.0 for 5%.
+    pub rate_percent: Option<f64>,
+    pub amount: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ShippingLine {
+    /// The shipping method the buyer chose, e.g. "Standard".
+    pub title: Option<String>,
+    pub code: Option<String>,
+    pub carrier: Option<String>,
+    pub price: Option<String>,
+    /// After shipping discounts.
+    pub discounted_price: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Refund {
+    pub refund_id: Option<String>,
+    pub refunded_at: Option<String>,
+    pub amount: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Invoice {
+    pub number: Option<String>,
+    pub date: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Attribute {
+    pub name: String,
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -160,12 +315,28 @@ pub struct Fulfillment {
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Shipment {
     pub shipment_id: Option<String>,
+    /// The shipment's own name or number, e.g. "1001-F1".
+    pub name: Option<String>,
     pub carrier: Option<String>,
+    /// The carrier's service, e.g. "DPD Next Day Delivery".
+    pub service: Option<String>,
     pub tracking_number: Option<String>,
+    pub tracking_url: Option<String>,
     pub status: Option<String>,
     pub shipped_at: Option<String>,
+    pub in_transit_at: Option<String>,
+    pub delivered_at: Option<String>,
+    pub estimated_delivery_at: Option<String>,
+    /// Which items, and how many of each, are in this shipment.
+    pub items: Vec<ShipmentItem>,
     /// Where this shipment leaves from.
     pub ship_from: Option<Location>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct ShipmentItem {
+    pub item_id: Option<String>,
+    pub quantity: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +354,34 @@ pub fn text(value: &Value) -> Option<String> {
 
 pub fn lower(value: &Value) -> Option<String> {
     text(value).map(|text| text.to_lowercase())
+}
+
+/// A list of strings, empty entries dropped.
+pub fn texts(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(text)
+        .collect()
+}
+
+/// Name/value pairs from a list of objects, e.g. `[{key, value}]`.
+pub fn attributes(value: &Value, name: &str, val: &str) -> Vec<Attribute> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            Some(Attribute {
+                name: text(&pair[name])?,
+                value: text(&pair[val]).or_else(|| {
+                    // Non-text values are passed on as their JSON text.
+                    (!pair[val].is_null()).then(|| pair[val].to_string())
+                }),
+            })
+        })
+        .collect()
 }
 
 /// An amount in hundredths (paise, cents), from "1499.5", "1499.00", 1499.5

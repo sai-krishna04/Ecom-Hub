@@ -1,67 +1,113 @@
 //! Amazon order (Orders API 2026-01-01 `Order`) -> the common OMS order format.
 //!
-//! Buyer, recipient (delivery address) and packages are asked for. If Amazon
-//! refuses buyer or recipient to the app, `customer` or `ship_to` is empty.
+//! Buyer, recipient (delivery address), packages and the other parts are
+//! asked for (`includedData`). If Amazon refuses buyer or recipient to the
+//! app, `customer`, `email` and the addresses are empty.
 
 use serde_json::Value;
 
 use super::NAME;
 use crate::marketplace::order::{
-    CommonOrder, CommonOrderItem, Fulfillment, Location, Place, Shipment, Status, amount, cents,
-    distinct_locations, lower, money, sum, text, utc,
+    Address, Attribute, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Shipment,
+    ShipmentItem, Status, amount, cents, distinct_locations, lower, money, sum, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
     let fulfillment = &order["fulfillment"];
     let marketplace_status = text(&fulfillment["fulfillmentStatus"]);
-    let lines = order["orderItems"].as_array().cloned().unwrap_or_default();
-    let address = &order["recipient"]["deliveryAddress"];
+    let lines: Vec<&Value> = list(&order["orderItems"]).collect();
+    let delivery = &order["recipient"]["deliveryAddress"];
+    let shipping_address = address(delivery);
 
-    // Line amounts by kind, from each line's proceeds breakdown.
-    let by_kind = |wanted: fn(&str) -> bool| {
-        sum(lines.iter().flat_map(|line| {
-            line["proceeds"]["breakdowns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|part| part["type"].as_str().is_some_and(wanted))
-                .map(|part| cents(&part["subtotal"]["amount"]))
-                .collect::<Vec<_>>()
-        }))
-    };
+    // Line amounts of the kinds `wanted`, summed over all lines.
+    let by_kind = |wanted: fn(&str) -> bool| sum(lines.iter().map(|line| kind_total(line, wanted)));
 
-    let shipments: Vec<Shipment> = order["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let shipments: Vec<Shipment> = list(&order["packages"])
         .map(|package| Shipment {
             shipment_id: text(&package["packageReferenceId"]),
             carrier: text(&package["carrier"]),
+            service: text(&package["shippingService"]),
             tracking_number: text(&package["trackingNumber"]),
             status: text(&package["packageStatus"]["detailedStatus"])
                 .or_else(|| text(&package["packageStatus"]["status"])),
             shipped_at: utc(&package["shipTime"]),
+            items: list(&package["packageItems"])
+                .map(|item| ShipmentItem {
+                    item_id: text(&item["orderItemId"]),
+                    quantity: item["quantity"].as_i64(),
+                })
+                .collect(),
             ship_from: ship_from(&package["shipFromAddress"]),
+            ..Shipment::default()
         })
         .collect();
+
+    // The promotions applied to any line, once each.
+    let mut discounts: Vec<Discount> = Vec::new();
+    for id in lines
+        .iter()
+        .flat_map(|line| list(&line["promotion"]["breakdowns"]))
+        .filter_map(|promotion| text(&promotion["promotionId"]))
+    {
+        if !discounts
+            .iter()
+            .any(|d| d.code.as_deref() == Some(id.as_str()))
+        {
+            discounts.push(Discount {
+                code: Some(id),
+                kind: Some("promotion".to_string()),
+                ..Discount::default()
+            });
+        }
+    }
+
+    // The buyer's own tax registration (business orders).
+    let buyer_tax_id = list(&order["tax"]["taxRegistrations"])
+        .find(|reg| reg["entityType"].as_str() == Some("BUYER"))
+        .and_then(|reg| text(&reg["taxRegistrationNumber"]));
+
+    let mut attributes: Vec<Attribute> = list(&order["orderAliases"])
+        .filter_map(|alias| {
+            Some(Attribute {
+                name: text(&alias["aliasType"])?,
+                value: text(&alias["aliasId"]),
+            })
+        })
+        .collect();
+    if let Some(status) = text(&order["preFulfillment"]["preFulfillmentStatus"]) {
+        attributes.push(Attribute {
+            name: "PRE_FULFILLMENT_STATUS".to_string(),
+            value: Some(status),
+        });
+    }
+    if let Some(preference) = text(&order["tax"]["taxInvoicing"]["buyerInvoicePreference"]) {
+        attributes.push(Attribute {
+            name: "BUYER_INVOICE_PREFERENCE".to_string(),
+            value: Some(preference),
+        });
+    }
 
     CommonOrder {
         marketplace: NAME,
         order_id: text(&order["orderId"]).unwrap_or_default(),
-        marketplace_order_id: None,
         status: status(marketplace_status.as_deref()),
-        payment_status: None,
-        payment_method: None,
         fulfillment_status: marketplace_status.as_deref().map(str::to_lowercase),
         marketplace_status,
         ordered_at: utc(&order["createdTime"]),
         updated_at: utc(&order["lastUpdatedTime"]),
-        cancelled_at: None,
-        customer: text(&address["name"]).or_else(|| text(&order["buyer"]["buyerName"])),
+        customer: shipping_address
+            .as_ref()
+            .and_then(|a| a.name.clone())
+            .or_else(|| text(&order["buyer"]["buyerName"])),
         account_name: text(&order["buyer"]["buyerName"]),
-        ship_to: place(address),
-        // Amazon names the address each package left from; an order that
-        // has not shipped has none yet.
+        // A masked relay address that forwards to the buyer.
+        email: text(&order["buyer"]["buyerEmail"]),
+        phone: shipping_address.as_ref().and_then(|a| a.phone.clone()),
+        buyer_tax_id,
+        ship_to: shipping_address.as_ref().and_then(Address::place),
+        shipping_address,
+        // Amazon delivers what it ships: from the address on each package;
+        // an order that has not shipped has none yet.
         ship_from: distinct_locations(shipments.iter().filter_map(|s| s.ship_from.clone())),
         currency: text(&order["proceeds"]["grandTotal"]["currencyCode"]).or_else(|| {
             lines
@@ -69,11 +115,12 @@ pub fn to_common(order: &Value) -> CommonOrder {
                 .find_map(|line| text(&line["proceeds"]["proceedsTotal"]["currencyCode"]))
         }),
         subtotal: by_kind(|kind| kind == "ITEM"),
-        discount: by_kind(|kind| kind.contains("DISCOUNT") || kind.contains("PROMOTION")),
+        discount: by_kind(is_discount),
         shipping: by_kind(|kind| kind == "SHIPPING"),
         tax: by_kind(|kind| kind.contains("TAX")),
         total: amount(&order["proceeds"]["grandTotal"]["amount"]),
-        items: lines.iter().map(item).collect(),
+        discounts,
+        items: lines.iter().map(|line| item(line)).collect(),
         items_complete: true,
         fulfillment: Fulfillment {
             channel: text(&order["salesChannel"]["marketplaceName"])
@@ -85,14 +132,28 @@ pub fn to_common(order: &Value) -> CommonOrder {
             deliver_by: utc(&fulfillment["deliverByWindow"]["latestDateTime"]),
         },
         shipments,
-        programs: order["programs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(text)
-            .collect(),
+        programs: texts(&order["programs"]),
+        attributes,
         raw: order.clone(),
+        ..CommonOrder::default()
     }
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn is_discount(kind: &str) -> bool {
+    kind.contains("DISCOUNT") || kind.contains("PROMOTION")
+}
+
+/// The sum of a line's proceeds breakdowns of the kinds `wanted`, in cents.
+fn kind_total(line: &Value, wanted: fn(&str) -> bool) -> Option<i64> {
+    let parts: Vec<i64> = list(&line["proceeds"]["breakdowns"])
+        .filter(|part| part["type"].as_str().is_some_and(wanted))
+        .filter_map(|part| cents(&part["subtotal"]["amount"]))
+        .collect();
+    (!parts.is_empty()).then(|| parts.iter().sum())
 }
 
 /// Amazon's fulfillment status in the common words. Unknown values count as
@@ -114,30 +175,48 @@ fn status(fulfillment_status: Option<&str>) -> Status {
 
 fn item(line: &Value) -> CommonOrderItem {
     let ordered = line["quantityOrdered"].as_i64().unwrap_or(0);
+    let product = &line["product"];
+    let unit = &product["price"]["unitPrice"]["amount"];
     CommonOrderItem {
         item_id: text(&line["orderItemId"]),
-        sku: text(&line["product"]["sellerSku"]),
-        title: text(&line["product"]["title"]),
+        sku: text(&product["sellerSku"]),
+        title: text(&product["title"]),
+        listing_id: text(&product["asin"]),
+        condition: text(&product["condition"]["conditionType"]),
         quantity: ordered,
         ordered_quantity: ordered,
-        unit_price: amount(&line["product"]["price"]["unitPrice"]["amount"]),
+        fulfilled_quantity: line["fulfillment"]["quantityFulfilled"].as_i64(),
+        unit_price: amount(unit),
         line_total: amount(&line["proceeds"]["proceedsTotal"]["amount"]).or_else(|| {
-            cents(&line["product"]["price"]["unitPrice"]["amount"])
+            cents(unit)
                 .and_then(|unit| unit.checked_mul(ordered))
                 .map(money)
         }),
-        status: None,
+        discount: kind_total(line, is_discount).map(money),
+        tax: kind_total(line, |kind| kind.contains("TAX")).map(money),
+        shipping: kind_total(line, |kind| kind == "SHIPPING").map(money),
+        gift_message: text(&line["fulfillment"]["packing"]["giftOption"]["giftMessage"]),
+        ..CommonOrderItem::default()
     }
 }
 
-fn place(address: &Value) -> Option<Place> {
-    let place = Place {
-        city: text(&address["city"]),
+fn address(address: &Value) -> Option<Address> {
+    Address {
+        name: text(&address["name"]),
+        company: text(&address["companyName"]),
+        line1: text(&address["addressLine1"]),
+        line2: text(&address["addressLine2"]),
+        line3: text(&address["addressLine3"]),
+        district: text(&address["districtOrCounty"]),
+        city: text(&address["city"]).or_else(|| text(&address["municipality"])),
         state: text(&address["stateOrRegion"]),
         postal_code: text(&address["postalCode"]),
         country: text(&address["countryCode"]),
-    };
-    (place != Place::default()).then_some(place)
+        phone: text(&address["phone"]),
+        kind: lower(&address["addressType"]),
+        ..Address::default()
+    }
+    .known()
 }
 
 /// The seller's address a package left from, without street lines.
@@ -242,5 +321,72 @@ mod tests {
         assert_eq!(order.customer, None);
         assert_eq!(order.account_name, None);
         assert_eq!(order.ship_to, None);
+    }
+
+    #[test]
+    fn converts_every_part_of_a_business_order() {
+        let order = orders()
+            .into_iter()
+            .find(|o| o["orderId"] == "028-1234567-8901234")
+            .unwrap();
+        let order = to_common(&order);
+        assert_eq!(order.buyer_tax_id.as_deref(), Some("TR1234567890"));
+        assert_eq!(
+            order.email.as_deref(),
+            Some("buyer-email@marketplace.amazon.com.tr")
+        );
+        // This order's delivery address carries no phone.
+        assert_eq!(order.phone, None);
+        let address = order.shipping_address.unwrap();
+        assert_eq!(address.name.as_deref(), Some("Mehmet Yilmaz"));
+        assert_eq!(address.line1.as_deref(), Some("Istiklal Caddesi No:42"));
+        assert_eq!(address.district.as_deref(), Some("Beyoglu"));
+        assert_eq!(address.kind.as_deref(), Some("commercial"));
+        assert_eq!(order.attributes[0].name, "SELLER_ORDER_ID");
+        assert_eq!(
+            order.attributes[0].value.as_deref(),
+            Some("TR-ORDER-2025-001")
+        );
+        assert_eq!(order.items[0].listing_id.as_deref(), Some("B09V3KXJPB"));
+        assert_eq!(order.items[0].condition.as_deref(), Some("NEW"));
+        assert_eq!(order.items[0].fulfilled_quantity, Some(2));
+    }
+
+    #[test]
+    fn tax_promotions_and_gifts() {
+        let all = orders();
+        let taxed = to_common(
+            all.iter()
+                .find(|o| o["orderId"] == "114-9876543-1234567")
+                .unwrap(),
+        );
+        assert_eq!(taxed.tax.as_deref(), Some("10.00"));
+        assert_eq!(taxed.items[0].tax.as_deref(), Some("10.00"));
+        assert_eq!(taxed.subtotal.as_deref(), Some("39.99"));
+        assert_eq!(taxed.phone.as_deref(), Some("+1 206 555 0100"));
+
+        let gift = to_common(&all[1]);
+        assert_eq!(gift.discounts.len(), 1);
+        assert_eq!(gift.discounts[0].code.as_deref(), Some("BR-NATAL-2024"));
+        assert!(
+            gift.items[0]
+                .gift_message
+                .as_deref()
+                .unwrap()
+                .starts_with("Feliz Natal")
+        );
+
+        let shipped = to_common(&all[0]);
+        assert_eq!(
+            shipped.shipments[0].service.as_deref(),
+            Some("DPD Next Day Delivery")
+        );
+        assert_eq!(
+            shipped.shipments[0].items[0].item_id.as_deref(),
+            Some("20276543210987")
+        );
+        let address = shipped.shipping_address.unwrap();
+        assert_eq!(address.line1.as_deref(), Some("45 Oak Avenue"));
+        assert_eq!(address.kind.as_deref(), Some("residential"));
     }
 }

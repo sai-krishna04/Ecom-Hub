@@ -5,8 +5,9 @@ use serde_json::Value;
 
 use super::NAME;
 use crate::marketplace::order::{
-    CommonOrder, CommonOrderItem, Fulfillment, Location, Place, Shipment, Status, amount, cents,
-    distinct_locations, lower, money, text, utc,
+    Address, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Refund, Shipment,
+    ShipmentItem, ShippingLine, Status, TaxLine, amount, attributes, cents, distinct_locations,
+    lower, money, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
@@ -23,17 +24,9 @@ pub fn to_common(order: &Value) -> CommonOrder {
         }
     };
 
-    let items = order["lineItems"]["nodes"]
-        .as_array()
-        .map(|nodes| nodes.iter().map(item).collect())
-        .unwrap_or_default();
-
     // Each fulfillment is a shipment. Fulfillments that failed or were
     // cancelled never left, so they are not counted.
-    let shipments: Vec<Shipment> = order["fulfillments"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let shipments: Vec<Shipment> = list(&order["fulfillments"])
         .filter(|f| {
             !matches!(
                 f["status"].as_str(),
@@ -44,14 +37,18 @@ pub fn to_common(order: &Value) -> CommonOrder {
         .collect();
     // Where the unshipped part is to leave from (only asked for when the
     // store granted fulfillment-order access), then where shipments left from.
-    let assigned = order["fulfillmentOrders"]["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let assigned = list(&order["fulfillmentOrders"]["nodes"])
         .filter(|fo| fo["status"].as_str() != Some("CANCELLED"))
         .filter_map(|fo| assigned_location(&fo["assignedLocation"]));
     let ship_from =
         distinct_locations(assigned.chain(shipments.iter().filter_map(|s| s.ship_from.clone())));
+
+    // Only when the app is approved for protected customer data (see
+    // `OrdersQuery`); a lower approval gives the town-level part only.
+    let shipping_address = address(&order["shippingAddress"]);
+    let billing_address = address(&order["billingAddress"]);
+    let payment_methods = texts(&order["paymentGatewayNames"]);
+    let tags = texts(&order["tags"]);
 
     CommonOrder {
         marketplace: NAME,
@@ -69,18 +66,27 @@ pub fn to_common(order: &Value) -> CommonOrder {
             fulfillment
         },
         payment_status: lower(&order["displayFinancialStatus"]),
-        payment_method: None,
+        payment_method: payment_method(&payment_methods),
         fulfillment_status: lower(&order["displayFulfillmentStatus"]),
-        ordered_at: utc(&order["createdAt"]),
+        ordered_at: utc(&order["processedAt"]).or_else(|| utc(&order["createdAt"])),
         updated_at: utc(&order["updatedAt"]),
         cancelled_at: utc(&order["cancelledAt"]),
-        // Only when the app is approved for names (see `OrdersQuery`).
-        customer: text(&order["shippingAddress"]["name"])
-            .or_else(|| text(&order["billingAddress"]["name"])),
+        closed_at: utc(&order["closedAt"]),
+        cancel_reason: lower(&order["cancelReason"]),
+        customer: shipping_address
+            .as_ref()
+            .and_then(|a| a.name.clone())
+            .or_else(|| billing_address.as_ref().and_then(|a| a.name.clone())),
         // Only with the read_customers scope; a guest checkout has none.
         account_name: text(&order["customer"]["displayName"]),
-        // Only when the app is approved for addresses (see `OrdersQuery`).
-        ship_to: ship_to(&order["shippingAddress"]),
+        email: text(&order["email"]).or_else(|| text(&order["customer"]["email"])),
+        phone: text(&order["phone"])
+            .or_else(|| shipping_address.as_ref().and_then(|a| a.phone.clone()))
+            .or_else(|| text(&order["customer"]["phone"])),
+        buyer_tax_id: None,
+        ship_to: shipping_address.as_ref().and_then(Address::place),
+        shipping_address,
+        billing_address,
         ship_from,
         currency: text(&order["currencyCode"]),
         subtotal: shop_amount(&order["subtotalPriceSet"]),
@@ -88,12 +94,124 @@ pub fn to_common(order: &Value) -> CommonOrder {
         shipping: shop_amount(&order["totalShippingPriceSet"]),
         tax: shop_amount(&order["totalTaxSet"]),
         total: shop_amount(&order["totalPriceSet"]),
-        items,
+        refunded: shop_amount(&order["totalRefundedSet"]),
+        taxes_included: order["taxesIncluded"].as_bool(),
+        payment_methods,
+        discounts: discounts(order),
+        tax_lines: list(&order["taxLines"]).map(tax_line).collect(),
+        shipping_lines: list(&order["shippingLines"]["nodes"])
+            .map(|line| ShippingLine {
+                title: text(&line["title"]),
+                code: text(&line["code"]),
+                carrier: text(&line["carrierIdentifier"]),
+                price: shop_amount(&line["originalPriceSet"]),
+                discounted_price: shop_amount(&line["discountedPriceSet"]),
+            })
+            .collect(),
+        refunds: list(&order["refunds"])
+            .map(|refund| Refund {
+                refund_id: text(&refund["id"]),
+                refunded_at: utc(&refund["createdAt"]),
+                amount: shop_amount(&refund["totalRefundedSet"]),
+                note: text(&refund["note"]),
+            })
+            .collect(),
+        invoice: None,
+        items: list(&order["lineItems"]["nodes"]).map(item).collect(),
         items_complete: order["lineItems"]["pageInfo"]["hasNextPage"].as_bool() != Some(true),
-        fulfillment: Fulfillment::default(),
+        fulfillment: Fulfillment {
+            // "Online Store", "Point of Sale", ...
+            channel: text(&order["app"]["name"]).or_else(|| text(&order["sourceName"])),
+            ..Fulfillment::default()
+        },
         shipments,
         programs: Vec::new(),
+        tags,
+        note: text(&order["note"]),
+        attributes: attributes(&order["customAttributes"], "key", "value"),
+        test: order["test"].as_bool() == Some(true),
         raw: order.clone(),
+    }
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+/// "cod" if the order is paid on delivery, "prepaid" if paid through a
+/// gateway; `None` if Shopify names no gateway.
+fn payment_method(gateways: &[String]) -> Option<String> {
+    if gateways.is_empty() {
+        return None;
+    }
+    let cod = gateways.iter().any(|gateway| {
+        let gateway = gateway.to_lowercase();
+        gateway.contains("cash on delivery") || gateway.contains("(cod)") || gateway == "cod"
+    });
+    Some(if cod { "cod" } else { "prepaid" }.to_string())
+}
+
+fn address(address: &Value) -> Option<Address> {
+    Address {
+        name: text(&address["name"]),
+        company: text(&address["company"]),
+        line1: text(&address["address1"]),
+        line2: text(&address["address2"]),
+        city: text(&address["city"]),
+        state: text(&address["province"]),
+        state_code: text(&address["provinceCode"]),
+        postal_code: text(&address["zip"]),
+        country: text(&address["countryCodeV2"]),
+        phone: text(&address["phone"]),
+        ..Address::default()
+    }
+    .known()
+}
+
+fn discounts(order: &Value) -> Vec<Discount> {
+    let mut found: Vec<Discount> = list(&order["discountApplications"]["nodes"])
+        .map(|application| {
+            let kind = match application["__typename"].as_str() {
+                Some("DiscountCodeApplication") => Some("code"),
+                Some("AutomaticDiscountApplication") => Some("automatic"),
+                Some("ManualDiscountApplication") => Some("manual"),
+                Some("ScriptDiscountApplication") => Some("script"),
+                _ => None,
+            };
+            let value = &application["value"];
+            Discount {
+                code: text(&application["code"]),
+                title: text(&application["title"]),
+                kind: kind.map(str::to_string),
+                amount: amount(&value["amount"]),
+                percentage: value["percentage"].as_f64(),
+            }
+        })
+        .collect();
+    // Codes Shopify lists without an application (older orders).
+    for code in texts(&order["discountCodes"]) {
+        if !found
+            .iter()
+            .any(|d| d.code.as_deref() == Some(code.as_str()))
+        {
+            found.push(Discount {
+                code: Some(code),
+                kind: Some("code".to_string()),
+                ..Discount::default()
+            });
+        }
+    }
+    found
+}
+
+fn tax_line(line: &Value) -> TaxLine {
+    TaxLine {
+        title: text(&line["title"]),
+        // Shopify gives the rate as a fraction: 0.05 for 5%.
+        rate_percent: line["rate"]
+            .as_f64()
+            .map(|rate| (rate * 10_000.0).round() / 100.0),
+        amount: shop_amount(&line["priceSet"]),
     }
 }
 
@@ -102,29 +220,48 @@ fn item(line: &Value) -> CommonOrderItem {
         .as_i64()
         .or_else(|| line["quantity"].as_i64())
         .unwrap_or(0);
+    let ordered = line["quantity"].as_i64().unwrap_or(0);
     let unit = cents(&line["originalUnitPriceSet"]["shopMoney"]["amount"]);
+    let tax_lines: Vec<TaxLine> = list(&line["taxLines"]).map(tax_line).collect();
+    let tax = tax_lines
+        .iter()
+        .filter_map(|tax| {
+            tax.amount
+                .as_ref()
+                .and_then(|a| cents(&Value::from(a.as_str())))
+        })
+        .reduce(|a, b| a + b)
+        .map(money);
     CommonOrderItem {
         item_id: text(&line["id"]),
         // Shopify sends "" or null for a product without a SKU.
         sku: text(&line["sku"]),
         title: text(&line["name"]),
+        variant: text(&line["variantTitle"]),
+        product_id: text(&line["product"]["id"]),
+        variant_id: text(&line["variant"]["id"]),
+        listing_id: None,
+        vendor: text(&line["vendor"]),
+        image_url: text(&line["image"]["url"]),
+        hsn_code: None,
+        condition: None,
         quantity,
-        ordered_quantity: line["quantity"].as_i64().unwrap_or(0),
+        ordered_quantity: ordered,
+        fulfilled_quantity: line["unfulfilledQuantity"]
+            .as_i64()
+            .map(|unfulfilled| (quantity - unfulfilled).max(0)),
         unit_price: unit.map(money),
         // Before order-level discounts; those are in the order's `discount`.
         line_total: unit.and_then(|unit| unit.checked_mul(quantity)).map(money),
+        discount: shop_amount(&line["totalDiscountSet"]),
+        tax,
+        shipping: None,
+        tax_lines,
+        gift_message: None,
         status: None,
+        cancel_reason: None,
+        attributes: attributes(&line["customAttributes"], "key", "value"),
     }
-}
-
-fn ship_to(address: &Value) -> Option<Place> {
-    let place = Place {
-        city: text(&address["city"]),
-        state: text(&address["province"]),
-        postal_code: text(&address["zip"]),
-        country: text(&address["countryCodeV2"]),
-    };
-    (place != Place::default()).then_some(place)
 }
 
 fn shipment(fulfillment: &Value) -> Shipment {
@@ -133,10 +270,23 @@ fn shipment(fulfillment: &Value) -> Shipment {
     let address = &location["address"];
     Shipment {
         shipment_id: text(&fulfillment["id"]),
+        name: text(&fulfillment["name"]),
         carrier: text(&tracking["company"]),
+        service: None,
         tracking_number: text(&tracking["number"]),
-        status: text(&fulfillment["status"]),
+        tracking_url: text(&tracking["url"]),
+        // "DELIVERED", "IN_TRANSIT", ... where Shopify knows; else SUCCESS.
+        status: text(&fulfillment["displayStatus"]).or_else(|| text(&fulfillment["status"])),
         shipped_at: utc(&fulfillment["createdAt"]),
+        in_transit_at: utc(&fulfillment["inTransitAt"]),
+        delivered_at: utc(&fulfillment["deliveredAt"]),
+        estimated_delivery_at: utc(&fulfillment["estimatedDeliveryAt"]),
+        items: list(&fulfillment["fulfillmentLineItems"]["nodes"])
+            .map(|line| ShipmentItem {
+                item_id: text(&line["lineItem"]["id"]),
+                quantity: line["quantity"].as_i64(),
+            })
+            .collect(),
         ship_from: Location {
             location_id: text(&location["id"]),
             name: text(&location["name"]),
@@ -203,7 +353,17 @@ mod tests {
         let shipment = &order.shipments[0];
         assert_eq!(shipment.carrier.as_deref(), Some("Delhivery"));
         assert_eq!(shipment.tracking_number.as_deref(), Some("DL123456789IN"));
-        assert_eq!(shipment.status.as_deref(), Some("SUCCESS"));
+        // Shopify's delivery status, where it knows one.
+        assert_eq!(shipment.status.as_deref(), Some("DELIVERED"));
+        assert_eq!(
+            shipment.delivered_at.as_deref(),
+            Some("2026-11-22T09:00:00Z")
+        );
+        assert_eq!(
+            shipment.tracking_url.as_deref(),
+            Some("https://track.example.com/DL123456789IN")
+        );
+        assert_eq!(shipment.items[0].quantity, Some(2));
         assert_eq!(shipment.shipped_at.as_deref(), Some("2026-11-21T05:00:00Z"));
         let warehouse = Location {
             location_id: Some("gid://shopify/Location/7770001".to_string()),
@@ -224,6 +384,58 @@ mod tests {
         assert_eq!(order.customer.as_deref(), Some("Asha Kumar"));
         // A gift: placed from another account.
         assert_eq!(order.account_name.as_deref(), Some("Meera Kumar"));
+    }
+
+    #[test]
+    fn converts_every_detail() {
+        let order = to_common(&mock::orders()[0]);
+        assert_eq!(order.payment_method.as_deref(), Some("cod"));
+        assert_eq!(order.payment_methods, ["Cash on Delivery (COD)"]);
+        assert_eq!(order.email.as_deref(), Some("asha@example.com"));
+        // No order phone: the delivery phone.
+        assert_eq!(order.phone.as_deref(), Some("+91 98450 00000"));
+        let address = order.shipping_address.as_ref().unwrap();
+        assert_eq!(address.line1.as_deref(), Some("12 MG Road"));
+        assert_eq!(address.state_code.as_deref(), Some("KA"));
+        assert!(order.billing_address.is_some());
+        assert_eq!(order.tags, ["vip", "repeat"]);
+        assert_eq!(order.note.as_deref(), Some("Please call before delivery"));
+        assert_eq!(order.attributes[0].name, "gift_wrap");
+        assert_eq!(order.fulfillment.channel.as_deref(), Some("Online Store"));
+        assert_eq!(order.taxes_included, Some(true));
+        assert_eq!(order.refunded.as_deref(), Some("0.00"));
+        assert_eq!(order.tax_lines[0].title.as_deref(), Some("IGST"));
+        assert_eq!(order.tax_lines[0].rate_percent, Some(5.0));
+        assert_eq!(order.tax_lines[0].amount.as_deref(), Some("70.00"));
+        assert_eq!(order.shipping_lines[0].title.as_deref(), Some("Standard"));
+        assert_eq!(order.shipping_lines[0].price.as_deref(), Some("80.00"));
+        // One discount, though listed both as an application and a code.
+        assert_eq!(order.discounts.len(), 1);
+        assert_eq!(order.discounts[0].code.as_deref(), Some("DIWALI10"));
+        assert_eq!(order.discounts[0].kind.as_deref(), Some("code"));
+        assert_eq!(order.discounts[0].percentage, Some(10.0));
+
+        let item = &order.items[0];
+        assert_eq!(item.variant.as_deref(), Some("Black / M"));
+        assert_eq!(item.vendor.as_deref(), Some("ESSDEE"));
+        assert_eq!(item.product_id.as_deref(), Some("gid://shopify/Product/1"));
+        assert_eq!(
+            item.image_url.as_deref(),
+            Some("https://cdn.example.com/tshirt.jpg")
+        );
+        assert_eq!(item.fulfilled_quantity, Some(2));
+        assert_eq!(item.tax.as_deref(), Some("70.00"));
+        assert_eq!(item.discount.as_deref(), Some("0.00"));
+    }
+
+    #[test]
+    fn payment_methods() {
+        assert_eq!(payment_method(&[]), None);
+        assert_eq!(
+            payment_method(&["Razorpay".to_string()]).as_deref(),
+            Some("prepaid")
+        );
+        assert_eq!(payment_method(&["COD".to_string()]).as_deref(), Some("cod"));
     }
 
     #[test]

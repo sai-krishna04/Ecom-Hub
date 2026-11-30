@@ -7,14 +7,55 @@
     "cancelledAt": null,
     "displayFinancialStatus": "PAID",
     "displayFulfillmentStatus": "FULFILLED",
-    "customer": { "displayName": "Meera Kumar" },
-    "shippingAddress": { "name": "Asha Kumar", "city": "Bengaluru", "province": "Karnataka", "zip": "560001", "countryCodeV2": "IN" },
+    "customer": {
+      "displayName": "Meera Kumar"
+    },
+    "shippingAddress": {
+      "name": "Asha Kumar",
+      "city": "Bengaluru",
+      "province": "Karnataka",
+      "zip": "560001",
+      "countryCodeV2": "IN",
+      "firstName": "Asha",
+      "lastName": "Kumar",
+      "company": null,
+      "address1": "12 MG Road",
+      "address2": "Flat 3",
+      "provinceCode": "KA",
+      "country": "India",
+      "phone": "+91 98450 00000"
+    },
     "currencyCode": "INR",
-    "subtotalPriceSet": { "shopMoney": { "amount": "1398.00", "currencyCode": "INR" } },
-    "totalDiscountsSet": { "shopMoney": { "amount": "0.00", "currencyCode": "INR" } },
-    "totalShippingPriceSet": { "shopMoney": { "amount": "80.00", "currencyCode": "INR" } },
-    "totalTaxSet": { "shopMoney": { "amount": "70.00", "currencyCode": "INR" } },
-    "totalPriceSet": { "shopMoney": { "amount": "1548.00", "currencyCode": "INR" } },
+    "subtotalPriceSet": {
+      "shopMoney": {
+        "amount": "1398.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalDiscountsSet": {
+      "shopMoney": {
+        "amount": "0.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalShippingPriceSet": {
+      "shopMoney": {
+        "amount": "80.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalTaxSet": {
+      "shopMoney": {
+        "amount": "70.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalPriceSet": {
+      "shopMoney": {
+        "amount": "1548.00",
+        "currencyCode": "INR"
+      }
+    },
     "lineItems": {
       "nodes": [
         {
@@ -23,21 +64,100 @@
           "sku": "ESD-TSHIRT-BLK-M",
           "quantity": 2,
           "currentQuantity": 2,
-          "originalUnitPriceSet": { "shopMoney": { "amount": "699.00", "currencyCode": "INR" } }
+          "originalUnitPriceSet": {
+            "shopMoney": {
+              "amount": "699.00",
+              "currencyCode": "INR"
+            }
+          },
+          "title": "Classic T-Shirt",
+          "variantTitle": "Black / M",
+          "vendor": "ESSDEE",
+          "unfulfilledQuantity": 0,
+          "requiresShipping": true,
+          "isGiftCard": false,
+          "image": {
+            "url": "https://cdn.example.com/tshirt.jpg"
+          },
+          "product": {
+            "id": "gid://shopify/Product/1"
+          },
+          "variant": {
+            "id": "gid://shopify/ProductVariant/11"
+          },
+          "customAttributes": [],
+          "discountedUnitPriceAfterAllDiscountsSet": {
+            "shopMoney": {
+              "amount": "699.0",
+              "currencyCode": "INR"
+            }
+          },
+          "originalTotalSet": {
+            "shopMoney": {
+              "amount": "1398.0",
+              "currencyCode": "INR"
+            }
+          },
+          "totalDiscountSet": {
+            "shopMoney": {
+              "amount": "0.0",
+              "currencyCode": "INR"
+            }
+          },
+          "taxLines": [
+            {
+              "title": "IGST",
+              "rate": 0.05,
+              "priceSet": {
+                "shopMoney": {
+                  "amount": "70.0",
+                  "currencyCode": "INR"
+                }
+              }
+            }
+          ]
         }
       ],
-      "pageInfo": { "hasNextPage": false }
+      "pageInfo": {
+        "hasNextPage": false
+      }
     },
     "fulfillments": [
       {
         "id": "gid://shopify/Fulfillment/8880001",
         "status": "SUCCESS",
         "createdAt": "2026-11-21T10:30:00+05:30",
-        "trackingInfo": [{ "company": "Delhivery", "number": "DL123456789IN" }],
+        "trackingInfo": [
+          {
+            "company": "Delhivery",
+            "number": "DL123456789IN",
+            "url": "https://track.example.com/DL123456789IN"
+          }
+        ],
         "location": {
           "id": "gid://shopify/Location/7770001",
           "name": "Tirupur Warehouse",
-          "address": { "city": "Tirupur", "province": "Tamil Nadu", "zip": "641604", "countryCode": "IN" }
+          "address": {
+            "city": "Tirupur",
+            "province": "Tamil Nadu",
+            "zip": "641604",
+            "countryCode": "IN"
+          }
+        },
+        "name": "1001-F1",
+        "displayStatus": "DELIVERED",
+        "inTransitAt": "2026-11-21T12:00:00Z",
+        "deliveredAt": "2026-11-22T09:00:00Z",
+        "estimatedDeliveryAt": null,
+        "fulfillmentLineItems": {
+          "nodes": [
+            {
+              "quantity": 2,
+              "lineItem": {
+                "id": "gid://shopify/LineItem/7770001"
+              }
+            }
+          ]
         }
       },
       {
@@ -45,9 +165,116 @@
         "status": "CANCELLED",
         "createdAt": "2026-11-21T09:00:00+05:30",
         "trackingInfo": [],
-        "location": { "id": "gid://shopify/Location/1", "name": "Old Store", "address": {} }
+        "location": {
+          "id": "gid://shopify/Location/1",
+          "name": "Old Store",
+          "address": {}
+        }
       }
-    ]
+    ],
+    "processedAt": "2026-11-20T06:15:00Z",
+    "closedAt": null,
+    "cancelReason": null,
+    "test": false,
+    "sourceName": "web",
+    "app": {
+      "name": "Online Store"
+    },
+    "paymentGatewayNames": [
+      "Cash on Delivery (COD)"
+    ],
+    "taxesIncluded": true,
+    "note": "Please call before delivery",
+    "tags": [
+      "vip",
+      "repeat"
+    ],
+    "discountCodes": [
+      "DIWALI10"
+    ],
+    "customAttributes": [
+      {
+        "key": "gift_wrap",
+        "value": "no"
+      }
+    ],
+    "email": "asha@example.com",
+    "phone": null,
+    "totalRefundedSet": {
+      "shopMoney": {
+        "amount": "0.0",
+        "currencyCode": "INR"
+      }
+    },
+    "currentTotalPriceSet": {
+      "shopMoney": {
+        "amount": "1548.0",
+        "currencyCode": "INR"
+      }
+    },
+    "taxLines": [
+      {
+        "title": "IGST",
+        "rate": 0.05,
+        "priceSet": {
+          "shopMoney": {
+            "amount": "70.0",
+            "currencyCode": "INR"
+          }
+        }
+      }
+    ],
+    "shippingLines": {
+      "nodes": [
+        {
+          "title": "Standard",
+          "code": "Standard",
+          "source": "shopify",
+          "carrierIdentifier": null,
+          "originalPriceSet": {
+            "shopMoney": {
+              "amount": "80.0",
+              "currencyCode": "INR"
+            }
+          },
+          "discountedPriceSet": {
+            "shopMoney": {
+              "amount": "80.0",
+              "currencyCode": "INR"
+            }
+          }
+        }
+      ]
+    },
+    "discountApplications": {
+      "nodes": [
+        {
+          "__typename": "DiscountCodeApplication",
+          "allocationMethod": "ACROSS",
+          "targetType": "LINE_ITEM",
+          "value": {
+            "percentage": 10.0
+          },
+          "code": "DIWALI10"
+        }
+      ]
+    },
+    "refunds": [],
+    "billingAddress": {
+      "name": "Asha Kumar",
+      "firstName": "Asha",
+      "lastName": "Kumar",
+      "company": null,
+      "address1": "12 MG Road",
+      "address2": "Flat 3",
+      "city": "Bengaluru",
+      "province": "Karnataka",
+      "provinceCode": "KA",
+      "zip": "560001",
+      "country": "India",
+      "countryCodeV2": "IN",
+      "phone": null
+    }
   },
   {
     "id": "gid://shopify/Order/5550001002",
@@ -58,11 +285,36 @@
     "displayFinancialStatus": "PENDING",
     "displayFulfillmentStatus": "UNFULFILLED",
     "currencyCode": "INR",
-    "subtotalPriceSet": { "shopMoney": { "amount": "2148.00", "currencyCode": "INR" } },
-    "totalDiscountsSet": { "shopMoney": { "amount": "150.00", "currencyCode": "INR" } },
-    "totalShippingPriceSet": { "shopMoney": { "amount": "0.00", "currencyCode": "INR" } },
-    "totalTaxSet": { "shopMoney": { "amount": "107.40", "currencyCode": "INR" } },
-    "totalPriceSet": { "shopMoney": { "amount": "2255.40", "currencyCode": "INR" } },
+    "subtotalPriceSet": {
+      "shopMoney": {
+        "amount": "2148.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalDiscountsSet": {
+      "shopMoney": {
+        "amount": "150.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalShippingPriceSet": {
+      "shopMoney": {
+        "amount": "0.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalTaxSet": {
+      "shopMoney": {
+        "amount": "107.40",
+        "currencyCode": "INR"
+      }
+    },
+    "totalPriceSet": {
+      "shopMoney": {
+        "amount": "2255.40",
+        "currencyCode": "INR"
+      }
+    },
     "lineItems": {
       "nodes": [
         {
@@ -71,7 +323,12 @@
           "sku": "ESD-TRACK-NVY-L",
           "quantity": 1,
           "currentQuantity": 1,
-          "originalUnitPriceSet": { "shopMoney": { "amount": "1299.00", "currencyCode": "INR" } }
+          "originalUnitPriceSet": {
+            "shopMoney": {
+              "amount": "1299.00",
+              "currencyCode": "INR"
+            }
+          }
         },
         {
           "id": "gid://shopify/LineItem/7770003",
@@ -79,10 +336,17 @@
           "sku": "",
           "quantity": 1,
           "currentQuantity": 0,
-          "originalUnitPriceSet": { "shopMoney": { "amount": "999.00", "currencyCode": "INR" } }
+          "originalUnitPriceSet": {
+            "shopMoney": {
+              "amount": "999.00",
+              "currencyCode": "INR"
+            }
+          }
         }
       ],
-      "pageInfo": { "hasNextPage": false }
+      "pageInfo": {
+        "hasNextPage": false
+      }
     }
   },
   {
@@ -94,11 +358,36 @@
     "displayFinancialStatus": "REFUNDED",
     "displayFulfillmentStatus": "UNFULFILLED",
     "currencyCode": "INR",
-    "subtotalPriceSet": { "shopMoney": { "amount": "499.00", "currencyCode": "INR" } },
-    "totalDiscountsSet": { "shopMoney": { "amount": "0.00", "currencyCode": "INR" } },
-    "totalShippingPriceSet": { "shopMoney": { "amount": "50.00", "currencyCode": "INR" } },
-    "totalTaxSet": { "shopMoney": { "amount": "24.95", "currencyCode": "INR" } },
-    "totalPriceSet": { "shopMoney": { "amount": "573.95", "currencyCode": "INR" } },
+    "subtotalPriceSet": {
+      "shopMoney": {
+        "amount": "499.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalDiscountsSet": {
+      "shopMoney": {
+        "amount": "0.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalShippingPriceSet": {
+      "shopMoney": {
+        "amount": "50.00",
+        "currencyCode": "INR"
+      }
+    },
+    "totalTaxSet": {
+      "shopMoney": {
+        "amount": "24.95",
+        "currencyCode": "INR"
+      }
+    },
+    "totalPriceSet": {
+      "shopMoney": {
+        "amount": "573.95",
+        "currencyCode": "INR"
+      }
+    },
     "lineItems": {
       "nodes": [
         {
@@ -107,10 +396,17 @@
           "sku": "ESD-CAP-GRY",
           "quantity": 1,
           "currentQuantity": 1,
-          "originalUnitPriceSet": { "shopMoney": { "amount": "499.00", "currencyCode": "INR" } }
+          "originalUnitPriceSet": {
+            "shopMoney": {
+              "amount": "499.00",
+              "currencyCode": "INR"
+            }
+          }
         }
       ],
-      "pageInfo": { "hasNextPage": false }
+      "pageInfo": {
+        "hasNextPage": false
+      }
     }
   }
 ]

@@ -63,7 +63,7 @@ const THROTTLE_RETRIES: usize = 3;
 enum Protected {
     /// The buyer's name (from the shipping, else billing address) and the
     /// shipping town, state, postcode and country.
-    NameAndAddress = 2,
+    Everything = 2,
     /// The shipping town, state, postcode and country.
     Address = 1,
     Nothing = 0,
@@ -72,7 +72,7 @@ enum Protected {
 impl Protected {
     fn from_u8(level: u8) -> Self {
         match level {
-            2 => Self::NameAndAddress,
+            2 => Self::Everything,
             1 => Self::Address,
             _ => Self::Nothing,
         }
@@ -80,7 +80,7 @@ impl Protected {
 
     fn less(self) -> Option<Self> {
         match self {
-            Self::NameAndAddress => Some(Self::Address),
+            Self::Everything => Some(Self::Address),
             Self::Address => Some(Self::Nothing),
             Self::Nothing => None,
         }
@@ -99,7 +99,7 @@ impl OrdersQuery {
     fn new(scopes: Option<&str>) -> Self {
         Self {
             scopes: scopes.map(str::to_string),
-            protected: AtomicU8::new(Protected::NameAndAddress as u8),
+            protected: AtomicU8::new(Protected::Everything as u8),
         }
     }
 
@@ -150,25 +150,21 @@ fn orders_query(scopes: Option<&str>, protected: Protected) -> String {
     let granted = |wanted: &str| {
         scopes.is_some_and(|scopes| scopes.split(',').any(|scope| scope.trim() == wanted))
     };
+    const ADDRESS: &str = "{ name firstName lastName company address1 address2 city \
+                           province provinceCode zip country countryCodeV2 phone }";
     let mut extra = String::new();
-    // The account holder's name: a customer record, which needs its own
-    // scope, and a name, which is protected customer data.
-    if protected == Protected::NameAndAddress && granted("read_customers") {
-        extra.push_str(
-            "
-      customer { displayName }",
-        );
-    }
     match protected {
-        Protected::NameAndAddress => extra.push_str(
-            "
-      shippingAddress { name city province zip countryCodeV2 }
-      billingAddress { name }",
-        ),
-        Protected::Address => extra.push_str(
-            "
-      shippingAddress { city province zip countryCodeV2 }",
-        ),
+        Protected::Everything => {
+            extra.push_str("\n      email\n      phone");
+            extra.push_str(&format!("\n      shippingAddress {ADDRESS}"));
+            extra.push_str(&format!("\n      billingAddress {ADDRESS}"));
+            // The account holder: a customer record, which needs its own scope.
+            if granted("read_customers") {
+                extra.push_str("\n      customer { id displayName email phone }");
+            }
+        }
+        Protected::Address => extra
+            .push_str("\n      shippingAddress { city province provinceCode zip countryCodeV2 }"),
         Protected::Nothing => {}
     }
     if granted("read_locations") {
@@ -176,10 +172,16 @@ fn orders_query(scopes: Option<&str>, protected: Protected) -> String {
             "
       fulfillments(first: 5) {
         id
+        name
         status
+        displayStatus
         createdAt
-        trackingInfo(first: 1) { company number }
+        inTransitAt
+        deliveredAt
+        estimatedDeliveryAt
+        trackingInfo(first: 3) { company number url }
         location { id name address { city province zip countryCode } }
+        fulfillmentLineItems(first: 10) { nodes { quantity lineItem { id } } }
       }",
         );
     }
@@ -194,40 +196,96 @@ fn orders_query(scopes: Option<&str>, protected: Protected) -> String {
       }",
         );
     }
-    format!(
-        "
-query Orders($search: String!, $after: String) {{
-  orders(first: 10, after: $after, query: $search, sortKey: CREATED_AT) {{
-    nodes {{
+    // Product and variant records need read_products.
+    let product = if granted("read_products") {
+        "\n          product { id }\n          variant { id }"
+    } else {
+        ""
+    };
+
+    const MONEY: &str = "{ shopMoney { amount currencyCode } }";
+    let query = "
+query Orders($search: String!, $after: String) {
+  orders(first: 10, after: $after, query: $search, sortKey: CREATED_AT) {
+    nodes {
       id
       name
       createdAt
+      processedAt
       updatedAt
+      closedAt
       cancelledAt
+      cancelReason
+      test
+      sourceName
+      app { name }
       displayFinancialStatus
       displayFulfillmentStatus
+      paymentGatewayNames
       currencyCode
-      subtotalPriceSet {{ shopMoney {{ amount currencyCode }} }}
-      totalDiscountsSet {{ shopMoney {{ amount currencyCode }} }}
-      totalShippingPriceSet {{ shopMoney {{ amount currencyCode }} }}
-      totalTaxSet {{ shopMoney {{ amount currencyCode }} }}
-      totalPriceSet {{ shopMoney {{ amount currencyCode }} }}
-      lineItems(first: 25) {{
-        nodes {{
+      taxesIncluded
+      note
+      tags
+      discountCodes
+      customAttributes { key value }
+      subtotalPriceSet MONEY
+      totalDiscountsSet MONEY
+      totalShippingPriceSet MONEY
+      totalTaxSet MONEY
+      totalPriceSet MONEY
+      totalRefundedSet MONEY
+      currentTotalPriceSet MONEY
+      taxLines { title rate priceSet MONEY }
+      shippingLines(first: 5) {
+        nodes { title code source carrierIdentifier originalPriceSet MONEY discountedPriceSet MONEY }
+      }
+      discountApplications(first: 10) {
+        nodes {
+          __typename
+          allocationMethod
+          targetType
+          value {
+            ... on MoneyV2 { amount currencyCode }
+            ... on PricingPercentageValue { percentage }
+          }
+          ... on DiscountCodeApplication { code }
+          ... on ManualDiscountApplication { title }
+          ... on AutomaticDiscountApplication { title }
+          ... on ScriptDiscountApplication { title }
+        }
+      }
+      refunds(first: 10) { id createdAt note totalRefundedSet MONEY }
+      lineItems(first: 25) {
+        nodes {
           id
           name
+          title
+          variantTitle
           sku
+          vendor
           quantity
           currentQuantity
-          originalUnitPriceSet {{ shopMoney {{ amount currencyCode }} }}
-        }}
-        pageInfo {{ hasNextPage }}
-      }}{extra}
-    }}
-    pageInfo {{ hasNextPage endCursor }}
-  }}
-}}"
-    )
+          unfulfilledQuantity
+          requiresShipping
+          isGiftCard
+          image { url }PRODUCT
+          customAttributes { key value }
+          originalUnitPriceSet MONEY
+          discountedUnitPriceAfterAllDiscountsSet MONEY
+          originalTotalSet MONEY
+          totalDiscountSet MONEY
+          taxLines { title rate priceSet MONEY }
+        }
+        pageInfo { hasNextPage }
+      }EXTRA
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}";
+    query
+        .replace("MONEY", MONEY)
+        .replace("PRODUCT", product)
+        .replace("EXTRA", &extra)
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +893,7 @@ mod tests {
         fetch_all(&http, &base, TOKEN, &query, "created_at:>='x'")
             .await
             .unwrap();
-        assert_eq!(query.protected(), Protected::NameAndAddress);
+        assert_eq!(query.protected(), Protected::Everything);
     }
 
     #[tokio::test]
@@ -886,17 +944,34 @@ mod tests {
         assert_eq!(orders_query(None, Protected::Nothing), plain);
         assert!(orders_query(None, Protected::Address).contains("shippingAddress {"));
         assert!(!orders_query(None, Protected::Address).contains("billingAddress"));
-        assert!(orders_query(None, Protected::NameAndAddress).contains("billingAddress { name }"));
+        let everything = orders_query(None, Protected::Everything);
+        assert!(everything.contains("billingAddress { name firstName"));
+        assert!(everything.contains("\n      email\n      phone"));
+        // The town-level step asks for no street, name, e-mail or phone.
+        let town = orders_query(None, Protected::Address);
+        assert!(town.contains("shippingAddress { city province provinceCode zip countryCodeV2 }"));
+        assert!(
+            !town.contains("address1")
+                && !town.contains("email")
+                && !town.contains("billingAddress")
+        );
+        // Product and variant records only with read_products.
+        assert!(!plain.contains("product { id }"));
+        assert!(
+            orders_query(Some("read_orders,read_products"), Protected::Nothing)
+                .contains("product { id }")
+        );
 
         let located = orders_query(Some("read_orders, read_locations"), Protected::Nothing);
         assert!(!located.contains("customer {"));
         let account = Some("read_orders,read_customers");
         assert!(
-            orders_query(account, Protected::NameAndAddress).contains("customer { displayName }")
+            orders_query(account, Protected::Everything)
+                .contains("customer { id displayName email phone }")
         );
         // Names refused: the account name goes too.
         assert!(!orders_query(account, Protected::Address).contains("customer {"));
-        assert!(!orders_query(None, Protected::NameAndAddress).contains("customer {"));
+        assert!(!orders_query(None, Protected::Everything).contains("customer {"));
         assert!(located.contains("fulfillments(") && !located.contains("fulfillmentOrders"));
 
         let both = orders_query(
