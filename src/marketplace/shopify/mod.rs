@@ -240,10 +240,25 @@ pub async fn orders_by_date_range(
     from_date: NaiveDate,
     to_date: NaiveDate,
 ) -> Result<OrderList, ApiError> {
-    let Some(account) = load_account(state, user_id).await? else {
+    let Some(mut account) = load_account(state, user_id).await? else {
         return Err(not_connected());
     };
-    check_history_limit(&account, from_date)?;
+    // The scopes on record come with the stored token, so they can be older
+    // than what the store now grants (a new app version added
+    // read_all_orders). Before refusing, get a fresh token, which records
+    // the current scopes, and check again. A permanent token's scopes are
+    // not on record, so it is never refused here.
+    if check_history_limit(&account, from_date).is_err()
+        && !matches!(account.auth, Auth::PermanentToken(_))
+    {
+        tracing::info!("{NAME}: checking for newly granted scopes before refusing the range");
+        clear_token(state, &account).await;
+        access_token(state, &account, true).await?;
+        account = load_account(state, user_id)
+            .await?
+            .ok_or_else(not_connected)?;
+        check_history_limit(&account, from_date)?;
+    }
 
     let mut token = access_token(state, &account, false).await?;
     let base = api_base(&state.config, &account.shop_domain);
