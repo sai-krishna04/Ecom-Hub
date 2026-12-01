@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::{api, auth::AuthUser, error::ApiError, marketplace::Marketplace, state::AppState};
 
 /// Longest date range one request may ask for.
-const MAX_RANGE_DAYS: i64 = 31;
+const MAX_RANGE_DAYS: i64 = 60;
 
 // Fields are optional so that a missing one produces our JSON error instead
 // of axum's plain-text rejection.
