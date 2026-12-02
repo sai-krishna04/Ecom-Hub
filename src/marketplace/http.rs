@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use reqwest::{RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
 use serde_json::Value;
 
-use super::upstream;
+use super::{request_log, upstream};
 use crate::error::ApiError;
 
 /// How hard to try.
@@ -82,31 +82,51 @@ pub async fn send_with(
     request: RequestBuilder,
     retry: Retry,
 ) -> Result<(StatusCode, Value), ApiError> {
+    let (client, request) = request.build_split();
+    let request = request.map_err(|err| {
+        tracing::error!(
+            "{marketplace}: could not build the request: {}",
+            err.without_url()
+        );
+        upstream(marketplace, "could not build the request")
+    })?;
+    // What was sent, masked, for the request log.
+    let sent = request_log::Sent::of(&request);
+
     let start = Instant::now();
     let mut attempt = 1;
     let mut original = Some(request);
     loop {
         // A request whose body cannot be copied can only be sent once.
         let request = original.take().expect("kept for every repeat");
-        let (this, can_repeat) = match request.try_clone() {
+        let (mut this, can_repeat) = match request.try_clone() {
             Some(copy) => {
                 original = Some(request);
                 (copy, true)
             }
             None => (request, false),
         };
-        let left = retry.budget.saturating_sub(start.elapsed());
-        let this = if retry.responses {
-            this.timeout(retry.attempt_timeout.min(left))
-        } else {
-            this
-        };
+        if retry.responses {
+            let left = retry.budget.saturating_sub(start.elapsed());
+            let limit = this.timeout().copied().unwrap_or(retry.attempt_timeout);
+            *this.timeout_mut() = Some(limit.min(retry.attempt_timeout).min(left));
+        }
         let more = can_repeat && attempt < retry.attempts;
         let wait = backoff(retry, attempt);
         let fits = |wait: Duration| start.elapsed() + wait < retry.budget;
+        let sent_at = Instant::now();
 
-        match this.send().await {
+        match client.execute(this).await {
             Err(err) => {
+                let err = err.without_url();
+                request_log::record(
+                    marketplace,
+                    &sent,
+                    attempt,
+                    sent_at.elapsed(),
+                    request_log::Outcome::Failed(describe(&err)),
+                )
+                .await;
                 let again = more
                     && fits(wait)
                     && (err.is_connect() || (retry.responses && err.is_timeout()));
@@ -121,13 +141,9 @@ pub async fn send_with(
                     attempt += 1;
                     continue;
                 }
-                let timed_out = err.is_timeout();
                 // `without_url`: a URL can carry identifiers we do not want in logs.
-                tracing::error!(
-                    "{marketplace}: request failed: {}",
-                    describe(&err.without_url())
-                );
-                let message = if timed_out {
+                tracing::error!("{marketplace}: request failed: {}", describe(&err));
+                let message = if err.is_timeout() {
                     "did not answer in time; try again in a minute"
                 } else {
                     "could not reach the marketplace"
@@ -136,9 +152,44 @@ pub async fn send_with(
             }
             Ok(response) => {
                 let status = response.status();
+                // The marketplace may say how long to wait.
+                let asked = retry_after(&response);
+                let headers = response.headers().clone();
+                let text = match response.text().await {
+                    Ok(text) => text,
+                    Err(err) => {
+                        let err = err.without_url();
+                        request_log::record(
+                            marketplace,
+                            &sent,
+                            attempt,
+                            sent_at.elapsed(),
+                            request_log::Outcome::Failed(format!(
+                                "HTTP {status}; reading the answer failed: {}",
+                                describe(&err)
+                            )),
+                        )
+                        .await;
+                        tracing::error!("{marketplace}: reading the response failed: {err}");
+                        return Err(upstream(
+                            marketplace,
+                            "the marketplace sent an unreadable response",
+                        ));
+                    }
+                };
+                request_log::record(
+                    marketplace,
+                    &sent,
+                    attempt,
+                    sent_at.elapsed(),
+                    request_log::Outcome::Answer {
+                        status: status.as_u16(),
+                        headers: &headers,
+                        body: &text,
+                    },
+                )
+                .await;
                 if retry.responses && worth_retrying(status) {
-                    // The marketplace may say how long to wait.
-                    let asked = retry_after(&response);
                     let wait = asked.unwrap_or(wait);
                     if more && fits(wait) {
                         warn(marketplace, status.as_str(), wait, attempt, retry.attempts);
@@ -149,7 +200,7 @@ pub async fn send_with(
                     tracing::error!("{marketplace}: HTTP {status} after {attempt} attempt(s)");
                     return Err(upstream(marketplace, gave_up(status, asked)));
                 }
-                return Ok((status, body(marketplace, response).await?));
+                return Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)));
             }
         }
     }
@@ -200,17 +251,6 @@ fn warn(marketplace: &str, why: &str, wait: Duration, attempt: u32, attempts: u3
         wait.as_secs_f64(),
         attempt + 1
     );
-}
-
-async fn body(marketplace: &str, response: Response) -> Result<Value, ApiError> {
-    let text = response.text().await.map_err(|err| {
-        tracing::error!(
-            "{marketplace}: reading the response failed: {}",
-            err.without_url()
-        );
-        upstream(marketplace, "the marketplace sent an unreadable response")
-    })?;
-    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
 }
 
 /// An error with its underlying causes ("error sending request: timed out"),

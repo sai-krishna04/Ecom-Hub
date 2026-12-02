@@ -72,6 +72,12 @@ async fn main() {
         Err(err) => tracing::warn!("could not compare the database with the models: {err}"),
     }
 
+    // Keep a raw log of marketplace requests and answers, if enabled.
+    if config.marketplace_log_days > 0 {
+        marketplace::request_log::enable(db_pool.clone());
+        marketplace::request_log::clean_up_every_hour(db_pool.clone(), config.marketplace_log_days);
+    }
+
     // 4. Bundle everything handlers need into AppState.
     let state = AppState {
         config,

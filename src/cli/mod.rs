@@ -390,6 +390,9 @@ async fn fetch(
     let marketplace = Marketplace::parse(Some(marketplace)).map_err(|err| err.parts().1)?;
     let pool = database::connect(&config.database_url).await?;
     let user_id = find_user(&pool, email).await?;
+    if config.marketplace_log_days > 0 {
+        crate::marketplace::request_log::enable(pool.clone());
+    }
     let state = AppState {
         config: config.clone(),
         http_client: reqwest::Client::builder()

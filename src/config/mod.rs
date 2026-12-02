@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub shopify_mock: bool,
     /// Where this server reaches its own stand-in; set only in mock mode.
     pub shopify_mock_url: Option<String>,
+    /// Days to keep the raw marketplace request log; 0 turns it off.
+    pub marketplace_log_days: u32,
 }
 
 /// The Shopify app's own credentials and addresses, from the Shopify Dev
@@ -78,6 +80,12 @@ impl AppConfig {
             shopify_api_url: optional_url("SHOPIFY_API_URL"),
             shopify_app: shopify_app(shopify_mock, &local_url),
             shopify_mock,
+            marketplace_log_days: match optional("MARKETPLACE_LOG_DAYS") {
+                None => 30,
+                Some(days) => days
+                    .parse()
+                    .expect("MARKETPLACE_LOG_DAYS must be a whole number of days (0 = off)"),
+            },
             shopify_mock_url: shopify_mock.then(|| format!("{local_url}/mock/shopify")),
         }
     }

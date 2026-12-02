@@ -392,6 +392,57 @@ pub const TABLES: &[Table] = &[
         indexes: &[],
         updated_at_trigger: false,
     },
+    // Every request sent to a marketplace and what came back, one row per
+    // attempt, with secrets masked (see `marketplace::request_log`). Rows
+    // older than MARKETPLACE_LOG_DAYS are deleted by the server.
+    Table {
+        name: "marketplace_request_log",
+        id_sequence: Some("marketplace_request_log_id_seq"),
+        columns: &[
+            id("make_id('rl', nextval('marketplace_request_log_id_seq'))"),
+            CREATED_AT,
+            Column::required("marketplace", "text"),
+            Column::optional("user_id", "text"),
+            Column::optional("operation", "text"),
+            Column::optional("group_id", "text"),
+            Column::required("attempt", "integer"),
+            Column::required("method", "text"),
+            Column::required("url", "text"),
+            Column::required("request_headers", "jsonb"),
+            Column::optional("request_body", "text"),
+            Column::optional("status", "integer"),
+            Column::optional("response_headers", "jsonb"),
+            Column::optional("response_body", "text"),
+            Column::optional("error", "text"),
+            Column::required("duration_ms", "integer"),
+        ],
+        primary_key: &["id"],
+        constraints: &[
+            Constraint::new(
+                "marketplace_request_log_id_check",
+                r"CHECK (id ~ '^rl-[0-9]{2,}$')",
+            ),
+            fk_user("marketplace_request_log_user_id_fkey"),
+        ],
+        indexes: &[
+            Index::new(
+                "marketplace_request_log_created_idx",
+                "CREATE INDEX marketplace_request_log_created_idx \
+                 ON marketplace_request_log (created_at)",
+            ),
+            Index::new(
+                "marketplace_request_log_user_idx",
+                "CREATE INDEX marketplace_request_log_user_idx \
+                 ON marketplace_request_log (user_id, marketplace, created_at)",
+            ),
+            Index::new(
+                "marketplace_request_log_group_idx",
+                "CREATE INDEX marketplace_request_log_group_idx \
+                 ON marketplace_request_log (group_id)",
+            ),
+        ],
+        updated_at_trigger: false,
+    },
 ];
 
 /// Rows every database must have, written so that running them again changes

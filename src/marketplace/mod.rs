@@ -16,6 +16,7 @@ pub mod amazon;
 pub mod flipkart;
 pub mod http;
 pub mod order;
+pub mod request_log;
 pub mod shopify;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
@@ -86,15 +87,20 @@ impl Marketplace {
         from_date: NaiveDate,
         to_date: NaiveDate,
     ) -> Result<OrderList, ApiError> {
-        let mut list = match self {
-            Self::Amazon => amazon::orders_by_date_range(state, user_id, from_date, to_date).await,
-            Self::Flipkart => {
-                flipkart::orders_by_date_range(state, user_id, from_date, to_date).await
+        let fetch = async {
+            match self {
+                Self::Amazon => {
+                    amazon::orders_by_date_range(state, user_id, from_date, to_date).await
+                }
+                Self::Flipkart => {
+                    flipkart::orders_by_date_range(state, user_id, from_date, to_date).await
+                }
+                Self::Shopify => {
+                    shopify::orders_by_date_range(state, user_id, from_date, to_date).await
+                }
             }
-            Self::Shopify => {
-                shopify::orders_by_date_range(state, user_id, from_date, to_date).await
-            }
-        }?;
+        };
+        let mut list = request_log::scope(user_id, "orders_by_date_range", fetch).await?;
         list.orders = match self {
             Self::Amazon => list
                 .orders
@@ -124,11 +130,14 @@ impl Marketplace {
         user_id: &str,
         order_id: &str,
     ) -> Result<OrderLookup, ApiError> {
-        let mut lookup = match self {
-            Self::Amazon => amazon::order_by_id(state, user_id, order_id).await,
-            Self::Flipkart => flipkart::order_by_id(state, user_id, order_id).await,
-            Self::Shopify => shopify::order_by_id(state, user_id, order_id).await,
-        }?;
+        let fetch = async {
+            match self {
+                Self::Amazon => amazon::order_by_id(state, user_id, order_id).await,
+                Self::Flipkart => flipkart::order_by_id(state, user_id, order_id).await,
+                Self::Shopify => shopify::order_by_id(state, user_id, order_id).await,
+            }
+        };
+        let mut lookup = request_log::scope(user_id, "order_by_id", fetch).await?;
         lookup.order = lookup.order.and_then(|raw| match self {
             Self::Amazon => Some(json(amazon::convert::to_common(&raw))),
             // { orderId, shipments: [...] }: the order this ID names.
