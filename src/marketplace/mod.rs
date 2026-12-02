@@ -18,6 +18,7 @@ pub mod http;
 pub mod order;
 pub mod request_log;
 pub mod shopify;
+pub mod summary;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
 use serde_json::Value;

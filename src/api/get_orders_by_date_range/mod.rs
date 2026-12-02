@@ -8,7 +8,13 @@ use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{api, auth::AuthUser, error::ApiError, marketplace::Marketplace, state::AppState};
+use crate::{
+    api,
+    auth::AuthUser,
+    error::ApiError,
+    marketplace::{Marketplace, summary::View},
+    state::AppState,
+};
 
 /// Longest date range one request may ask for.
 const MAX_RANGE_DAYS: i64 = 60;
@@ -20,6 +26,8 @@ pub struct Params {
     marketplace: Option<String>,
     from_date: Option<String>,
     to_date: Option<String>,
+    /// summary (default) or full.
+    view: Option<String>,
 }
 
 pub async fn handler(
@@ -29,6 +37,7 @@ pub async fn handler(
 ) -> Result<Json<Value>, ApiError> {
     // 1. Check the request.
     let marketplace = Marketplace::parse(params.marketplace.as_deref())?;
+    let view = View::parse(params.view.as_deref())?;
     let from_date = parse_date("from_date", params.from_date.as_deref())?;
     let to_date = parse_date("to_date", params.to_date.as_deref())?;
     if from_date > to_date {
@@ -47,7 +56,7 @@ pub async fn handler(
         .orders_by_date_range(&state, &user.user_id, from_date, to_date)
         .await?;
 
-    // 3. Answer. The orders are in the marketplace's own format.
+    // 3. Answer, in the view asked for (the short format by default).
     Ok(Json(json!({
         "authorized": true,
         "user_id": user.user_id,
@@ -59,7 +68,8 @@ pub async fn handler(
         // false: the marketplace had more than we fetch at once; ask for a
         // shorter date range to get the rest.
         "complete": list.complete,
-        "orders": list.orders,
+        "view": api::view_name(view),
+        "orders": list.orders.into_iter().map(|order| view.order(order)).collect::<Vec<_>>(),
         "message": api::message(list.source),
     })))
 }

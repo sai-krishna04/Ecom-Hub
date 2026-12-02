@@ -78,6 +78,9 @@ pub struct CommonOrder {
     pub tax_lines: Vec<TaxLine>,
     pub shipping_lines: Vec<ShippingLine>,
     pub refunds: Vec<Refund>,
+    /// Payment transactions (sale, capture, refund...), when the marketplace
+    /// sends them (Shopify).
+    pub transactions: Vec<Transaction>,
     pub invoice: Option<Invoice>,
     pub items: Vec<CommonOrderItem>,
     /// `false` if the order has more items than were fetched.
@@ -237,6 +240,19 @@ pub struct Refund {
     pub refunded_at: Option<String>,
     pub amount: Option<String>,
     pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Transaction {
+    pub transaction_id: Option<String>,
+    /// sale, authorization, capture, refund, void ... in lower case.
+    pub kind: Option<String>,
+    /// success, pending, failure, error ... in lower case.
+    pub status: Option<String>,
+    pub amount: Option<String>,
+    /// The payment gateway or method.
+    pub method: Option<String>,
+    pub at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

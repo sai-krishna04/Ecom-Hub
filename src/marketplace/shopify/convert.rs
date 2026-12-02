@@ -6,8 +6,8 @@ use serde_json::Value;
 use super::NAME;
 use crate::marketplace::order::{
     Address, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Refund, Shipment,
-    ShipmentItem, ShippingLine, Status, TaxLine, amount, attributes, cents, distinct_locations,
-    lower, money, text, texts, utc,
+    ShipmentItem, ShippingLine, Status, TaxLine, Transaction, amount, attributes, cents,
+    distinct_locations, lower, money, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
@@ -114,6 +114,16 @@ pub fn to_common(order: &Value) -> CommonOrder {
                 refunded_at: utc(&refund["createdAt"]),
                 amount: shop_amount(&refund["totalRefundedSet"]),
                 note: text(&refund["note"]),
+            })
+            .collect(),
+        transactions: list(&order["transactions"])
+            .map(|transaction| Transaction {
+                transaction_id: text(&transaction["id"]),
+                kind: lower(&transaction["kind"]),
+                status: lower(&transaction["status"]),
+                amount: shop_amount(&transaction["amountSet"]),
+                method: text(&transaction["gateway"]),
+                at: utc(&transaction["processedAt"]),
             })
             .collect(),
         invoice: None,

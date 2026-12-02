@@ -90,7 +90,7 @@ pub fn to_common(order: &Value) -> CommonOrder {
     CommonOrder {
         marketplace: NAME,
         order_id: text(&order["orderId"]).unwrap_or_default(),
-        status: status(marketplace_status.as_deref()),
+        status: returned_or(&order["packages"], status(marketplace_status.as_deref())),
         fulfillment_status: marketplace_status.as_deref().map(str::to_lowercase),
         marketplace_status,
         ordered_at: utc(&order["createdTime"]),
@@ -154,6 +154,28 @@ fn kind_total(line: &Value, wanted: fn(&str) -> bool) -> Option<i64> {
         .filter_map(|part| cents(&part["subtotal"]["amount"]))
         .collect();
     (!parts.is_empty()).then(|| parts.iter().sum())
+}
+
+/// Amazon keeps an order at SHIPPED when its parcel comes back to the seller
+/// (RTO): only the package says so (status UNDELIVERABLE, detailed status
+/// RETURNING_TO_SELLER or RETURNED_TO_SELLER). When every package of a
+/// shipped order is on its way back or back, the order counts as returned.
+fn returned_or(packages: &Value, status: Status) -> Status {
+    let packages: Vec<&Value> = list(packages).collect();
+    let returned = |package: &&Value| {
+        let state = &package["packageStatus"];
+        let detailed = text(&state["detailedStatus"])
+            .unwrap_or_default()
+            .to_uppercase();
+        let overall = text(&state["status"]).unwrap_or_default().to_uppercase();
+        detailed.contains("RETURN") || overall == "UNDELIVERABLE"
+    };
+    let shipped = matches!(status, Status::Fulfilled | Status::PartiallyFulfilled);
+    if shipped && !packages.is_empty() && packages.iter().all(returned) {
+        Status::Returned
+    } else {
+        status
+    }
 }
 
 /// Amazon's fulfillment status in the common words. Unknown values count as
@@ -234,6 +256,8 @@ fn ship_from(address: &Value) -> Option<Location> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// Two orders exactly as Amazon's sandbox returned them.
@@ -296,6 +320,30 @@ mod tests {
         assert_eq!(order.currency.as_deref(), Some("BRL"));
         assert!(order.shipments.is_empty());
         assert!(order.ship_from.is_empty());
+    }
+
+    #[test]
+    fn a_parcel_back_with_the_seller_is_a_return() {
+        let package = |status: &str, detailed: &str| json!({ "packageStatus": { "status": status, "detailedStatus": detailed } });
+        let back = json!([package("UNDELIVERABLE", "RETURNED_TO_SELLER")]);
+        assert_eq!(returned_or(&back, Status::Fulfilled), Status::Returned);
+        let going_back = json!([package("IN_TRANSIT", "RETURNING_TO_SELLER")]);
+        assert_eq!(
+            returned_or(&going_back, Status::Fulfilled),
+            Status::Returned
+        );
+        // One of two parcels delivered: not a return.
+        let mixed = json!([
+            package("UNDELIVERABLE", "RETURNED_TO_SELLER"),
+            package("DELIVERED", "DELIVERED")
+        ]);
+        assert_eq!(returned_or(&mixed, Status::Fulfilled), Status::Fulfilled);
+        // Cancelled stays cancelled; no packages changes nothing.
+        assert_eq!(returned_or(&back, Status::Cancelled), Status::Cancelled);
+        assert_eq!(
+            returned_or(&json!([]), Status::Fulfilled),
+            Status::Fulfilled
+        );
     }
 
     #[test]

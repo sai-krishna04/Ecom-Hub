@@ -255,6 +255,7 @@ query Orders($search: String!, $after: String) {
         }
       }
       refunds(first: 10) { id createdAt note totalRefundedSet MONEY }
+      transactions(first: 10) { id kind status gateway processedAt amountSet MONEY }
       lineItems(first: 25) {
         nodes {
           id

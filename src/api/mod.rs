@@ -43,3 +43,11 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/shopify/status", get(shopify_connection::status))
         .route_layer(middleware::from_fn_with_state(state, auth::require_auth))
 }
+
+/// The name of a view, as answers report it.
+pub fn view_name(view: crate::marketplace::summary::View) -> &'static str {
+    match view {
+        crate::marketplace::summary::View::Summary => "summary",
+        crate::marketplace::summary::View::Full => "full",
+    }
+}
