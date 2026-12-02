@@ -102,6 +102,7 @@ impl Marketplace {
             }
         };
         let mut list = request_log::scope(user_id, "orders_by_date_range", fetch).await?;
+        let seller = self.seller_id(state, user_id).await;
         list.orders = match self {
             Self::Amazon => list
                 .orders
@@ -121,6 +122,9 @@ impl Marketplace {
                 .map(json)
                 .collect(),
         };
+        for order in &mut list.orders {
+            set_seller(order, seller.as_deref());
+        }
         Ok(list)
     }
 
@@ -152,7 +156,44 @@ impl Marketplace {
             }
             Self::Shopify => Some(json(shopify::convert::to_common(&raw))),
         });
+        if let Some(order) = lookup.order.as_mut() {
+            set_seller(order, self.seller_id(state, user_id).await.as_deref());
+        }
         Ok(lookup)
+    }
+
+    /// The seller account the user's orders come from: Amazon's seller ID
+    /// (merchant token), Flipkart's seller ID, or the Shopify store's name
+    /// (4967a2-2 for 4967a2-2.myshopify.com). `None` if it is not stored.
+    async fn seller_id(self, state: &AppState, user_id: &str) -> Option<String> {
+        let sql = match self {
+            Self::Amazon => "SELECT seller_id FROM amazon_cred WHERE user_id = $1 AND is_active",
+            Self::Flipkart => {
+                "SELECT seller_id FROM flipkart_cred WHERE user_id = $1 AND is_active"
+            }
+            Self::Shopify => {
+                "SELECT shop_domain FROM shopify_cred WHERE user_id = $1 AND is_active"
+            }
+        };
+        let value: Option<String> = sqlx::query_scalar(sql)
+            .bind(user_id)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|err| tracing::warn!("{}: could not read the seller ID: {err}", self.code()))
+            .ok()
+            .flatten();
+        let value = value?.trim().trim_end_matches(".myshopify.com").to_string();
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+/// Put the seller ID on an order (JSON in the common format).
+fn set_seller(order: &mut Value, seller: Option<&str>) {
+    if let Some(map) = order.as_object_mut() {
+        map.insert(
+            "seller_id".to_string(),
+            seller.map_or(Value::Null, Value::from),
+        );
     }
 }
 

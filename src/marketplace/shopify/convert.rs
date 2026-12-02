@@ -52,6 +52,7 @@ pub fn to_common(order: &Value) -> CommonOrder {
 
     CommonOrder {
         marketplace: NAME,
+        seller_id: None,
         // "#1001" -> "1001": the same value the fetch by order ID accepts.
         order_id: order["name"]
             .as_str()

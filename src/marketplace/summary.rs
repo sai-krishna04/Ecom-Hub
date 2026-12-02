@@ -3,7 +3,7 @@
 //! send is `null`.
 //!
 //! ```text
-//! marketplace, order_id, ordered_at, status
+//! marketplace, seller_id, order_id, ordered_at, status
 //! customer_name, phone, address { line1, line2, line3, landmark, city,
 //!                                 district, state, postal_code, country }
 //! currency, total_amount, total_tax
@@ -54,6 +54,7 @@ pub fn summary(order: &Value) -> Value {
     let shipping = &order["shipping_address"];
     json!({
         "marketplace": order["marketplace"],
+        "seller_id": order["seller_id"],
         "order_id": order["order_id"],
         "ordered_at": order["ordered_at"],
         "status": order["status"],

@@ -20,6 +20,9 @@ use serde_json::Value;
 pub struct CommonOrder {
     /// "amazon", "flipkart" or "shopify".
     pub marketplace: &'static str,
+    /// The seller account the order belongs to (Amazon or Flipkart seller
+    /// ID, Shopify store name); filled in after conversion.
+    pub seller_id: Option<String>,
     /// The ID the seller sees, and the one `GET /api/orders/{order_id}` takes.
     pub order_id: String,
     /// The marketplace's internal ID, if it differs from `order_id`.
