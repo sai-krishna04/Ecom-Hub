@@ -60,6 +60,22 @@ pub const ONCE: Retry = Retry {
     responses: false,
 };
 
+/// The HTTP client every marketplace call goes through.
+///
+/// - A connection that is not open within 5 seconds is given up (and the
+///   request retried), instead of waiting out the whole attempt: on a lossy
+///   network a lost connection then costs 5 seconds, not 15.
+/// - Idle connections are closed after 30 seconds and kept alive meanwhile,
+///   so a request never goes out on a connection a router dropped silently.
+pub fn client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+}
+
 /// Send a read request (see `READS`) and return the status with the body
 /// parsed as JSON (`Value::Null` if the body is empty or not JSON).
 pub async fn send(

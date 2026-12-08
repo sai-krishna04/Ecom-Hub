@@ -30,7 +30,6 @@
 use std::{
     io::{self, BufRead, Write},
     sync::Arc,
-    time::Duration,
 };
 
 use chrono::NaiveDate;
@@ -395,9 +394,7 @@ async fn fetch(
     }
     let state = AppState {
         config: config.clone(),
-        http_client: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?,
+        http_client: crate::marketplace::http::client()?,
         db_pool: pool,
     };
 

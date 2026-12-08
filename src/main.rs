@@ -9,7 +9,7 @@ mod marketplace;
 mod schema;
 mod state;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
@@ -42,10 +42,7 @@ async fn main() {
     let addr = format!("{}:{}", config.server_host, config.server_port);
 
     // 2. Build the one HTTP client the whole app will share.
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("failed to build HTTP client");
+    let http_client = marketplace::http::client().expect("failed to build HTTP client");
 
     // 3. Open the database pool; stop startup if the database is unreachable.
     let db_pool = match database::connect(&config.database_url).await {
