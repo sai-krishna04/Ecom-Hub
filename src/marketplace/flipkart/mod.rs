@@ -261,7 +261,7 @@ fn as_order(order_id: &str, shipments: Vec<Value>) -> Option<Value> {
 
 /// The filters that together cover every shipment ordered in the date range.
 /// Flipkart requires a `type` on each search and, for some types, a further
-/// split, so one date range needs six searches.
+/// split, so one date range needs eight searches.
 fn searches(from_date: NaiveDate, to_date: NaiveDate) -> Vec<Value> {
     // Flipkart reads these as ISO date-times; the +05:30 offset is explicit.
     let order_date = json!({
@@ -275,13 +275,17 @@ fn searches(from_date: NaiveDate, to_date: NaiveDate) -> Vec<Value> {
         "orderDate": order_date,
     })];
     // Dispatched shipments must be asked for separately per shipment type.
+    // PICKUP_COMPLETE gets its own search: listed together with SHIPPED and
+    // DELIVERED, Flipkart answers with no shipments at all (seen 2026-12-08).
     for shipment_type in ["NORMAL", "SELF"] {
-        filters.push(json!({
-            "type": "postDispatch",
-            "states": ["SHIPPED", "DELIVERED", "PICKUP_COMPLETE"],
-            "shipmentTypes": [shipment_type],
-            "orderDate": order_date,
-        }));
+        for states in [&["SHIPPED", "DELIVERED"][..], &["PICKUP_COMPLETE"]] {
+            filters.push(json!({
+                "type": "postDispatch",
+                "states": states,
+                "shipmentTypes": [shipment_type],
+                "orderDate": order_date,
+            }));
+        }
     }
     // Cancelled shipments must be asked for separately per kind of cancellation.
     for cancellation in [
@@ -297,6 +301,23 @@ fn searches(from_date: NaiveDate, to_date: NaiveDate) -> Vec<Value> {
         }));
     }
     filters
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn pickup_complete_is_never_mixed_with_other_states() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let filters = searches(day, day);
+        assert_eq!(filters.len(), 8);
+        for filter in filters.iter().filter(|f| f["type"] == "postDispatch") {
+            let states = filter["states"].as_array().unwrap();
+            let pickup = states.iter().any(|s| s == "PICKUP_COMPLETE");
+            assert!(!pickup || states.len() == 1, "{filter}");
+        }
+    }
 }
 
 /// The full address of the next page. Flipkart may send a path or a full URL;
