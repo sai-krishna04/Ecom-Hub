@@ -129,6 +129,7 @@ cargo run -- sellers <email>                                   # list connected 
 cargo run -- disconnect <marketplace> <email> [seller]         # remove one
 cargo run -- fetch-orders <marketplace> <email> <from> <to> [seller]   # test a connection
 cargo run -- fetch-order <marketplace> <email> <order-id> [seller]
+cargo run -- fetch-stock <marketplace> <email> [sku,sku|all] [seller]   # stock on the marketplace
 cargo run -- check                                             # check config, database, migrations
 cargo run -- help
 ```
@@ -150,6 +151,7 @@ Authorization: Bearer <secret>
 | GET | `/api/orders?marketplace=&from_date=&to_date=[&seller_id=]` | orders in a date range |
 | GET | `/api/orders/{order_id}?marketplace=[&seller_id=]` | one order |
 | GET | `/api/sellers` | the organization's seller accounts |
+| GET | `/api/stock?marketplace=[&skus=A,B][&page=][&seller_id=]` | stock each listing shows on the marketplace (read only) |
 | POST | `/api/shopify/connect` | start connecting a Shopify store |
 | GET | `/api/shopify/status` | Shopify connection state |
 | GET | `/api/info` | app name and environment |
@@ -178,6 +180,15 @@ shipment's `status`):
 
 The order's `shipment_status` is the state needing attention first (lost,
 failed delivery, a return), else the shipment furthest behind.
+
+### Stock
+
+`/api/stock` reads what each listing shows: SKU, title, status, marketplace
+IDs (ASIN; FSN and listing ID; Shopify product, variant and inventory item)
+and `quantity` (Amazon: the seller's own stock, not FBA; Flipkart: enabled
+locations; Shopify: "available" at the locations). Without `skus` it lists
+every listing a page at a time: while `complete` is false, ask again with
+`page` = `next_page`. Flipkart can only be asked by SKU (at most 100).
 
 `seller_id` is needed only when the organization has several sellers on that
 marketplace. An answer with `"complete": false` means the marketplace had more

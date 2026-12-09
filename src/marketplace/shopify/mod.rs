@@ -44,7 +44,9 @@ use serde_json::{Value, json};
 
 use super::{
     OrderList, OrderLookup, Source, Tenant, choose, day_start, expiry_in, http, ist, request_log,
-    seller_label, send, token_lock, upstream, utc_text,
+    seller_label, send,
+    stock::{StockAtLocation, StockLevel, StockPage, StockQuery, total},
+    token_lock, upstream, utc_text,
 };
 use crate::{
     config::AppConfig, crypto::Aad, entities::shopify_cred, error::ApiError, state::AppState,
@@ -730,6 +732,237 @@ async fn api_error(state: &AppState, account: &Account, failure: Failure) -> Api
 }
 
 // ---------------------------------------------------------------------------
+// Stock
+// ---------------------------------------------------------------------------
+
+/// Pages read in one request at most (1000 variants); the answer then says
+/// where to go on.
+const STOCK_PAGES: usize = 20;
+
+/// 50 variants a page: with up to five locations each this stays well within
+/// Shopify's cost limit for one query.
+const STOCK_QUERY: &str = "
+query Stock($after: String, $search: String) {
+  productVariants(first: 50, after: $after, query: $search) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id sku title
+      product { id title status }
+      inventoryItem {
+        id tracked
+        inventoryLevels(first: 5) {
+          nodes {
+            location { id name }
+            quantities(names: [\"available\", \"on_hand\", \"committed\"]) { name quantity }
+          }
+        }
+      }
+    }
+  }
+}";
+
+/// The store's variants and their stock at each location: every variant
+/// page by page, or only the SKUs asked for. Needs read_products and
+/// read_inventory.
+pub async fn stock(
+    state: &AppState,
+    tenant: &Tenant,
+    query: &StockQuery,
+) -> Result<StockPage, ApiError> {
+    if state.config.shopify_mock {
+        return Err(ApiError::BadRequest(
+            "stock cannot be read from the Shopify mock".to_string(),
+        ));
+    }
+    let account = load_account(state, tenant).await?;
+    let mut token = access_token(state, &account).await?;
+    let base = api_base(&state.config, &account.shop_domain);
+    let search = sku_search(&query.skus);
+    let mut result = stock_pages(&state.http_client, &base, &token, search.as_deref(), query).await;
+    if rejected(&result, &account) {
+        token = renewed_token(state, &account).await?;
+        result = stock_pages(&state.http_client, &base, &token, search.as_deref(), query).await;
+    }
+    match result {
+        Ok(mut page) => {
+            page.seller_id = seller_label(&account.shop_domain);
+            Ok(page)
+        }
+        Err(failure) => Err(api_error(state, &account, failure).await),
+    }
+}
+
+async fn stock_pages(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    search: Option<&str>,
+    query: &StockQuery,
+) -> Result<StockPage, Failure> {
+    let mut page = StockPage {
+        complete: true,
+        ..StockPage::default()
+    };
+    let mut after = query.page.clone();
+    for _ in 0..STOCK_PAGES {
+        if http::out_of_time() {
+            page.complete = false;
+            page.next_page = after;
+            return Ok(page);
+        }
+        let variables = json!({ "after": after, "search": search });
+        let data = run_query(http, base, token, STOCK_QUERY, variables).await?;
+        let variants = &data["productVariants"];
+        // A variant without a SKU cannot be matched to an item: left out.
+        page.items.extend(
+            variants["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(stock_level),
+        );
+        after = variants["pageInfo"]["endCursor"]
+            .as_str()
+            .map(str::to_string);
+        if variants["pageInfo"]["hasNextPage"].as_bool() != Some(true) || after.is_none() {
+            after = None;
+            break;
+        }
+    }
+    if after.is_some() {
+        page.complete = false;
+        page.next_page = after;
+    }
+    // Shopify's search also matches SKUs that merely start alike: keep the
+    // exact ones, and say which were not there.
+    if !query.skus.is_empty() {
+        page.items.retain(|item| query.skus.contains(&item.sku));
+        page.not_found = query
+            .skus
+            .iter()
+            .filter(|sku| !page.items.iter().any(|item| &item.sku == *sku))
+            .cloned()
+            .collect();
+    }
+    Ok(page)
+}
+
+/// A Shopify search for exactly these SKUs; `None` for every variant.
+fn sku_search(skus: &[String]) -> Option<String> {
+    let terms: Vec<String> = skus
+        .iter()
+        .map(|sku| format!("sku:\"{}\"", sku.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" OR "))
+}
+
+/// One variant in the common stock shape; `None` if it has no SKU.
+fn stock_level(variant: &Value) -> Option<StockLevel> {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let sku = text(&variant["sku"]).filter(|sku| !sku.trim().is_empty())?;
+    let item = &variant["inventoryItem"];
+    let tracked = item["tracked"].as_bool() != Some(false);
+    let locations: Vec<StockAtLocation> = item["inventoryLevels"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|level| {
+            let quantity = |name: &str| {
+                level["quantities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|q| q["name"].as_str() == Some(name))
+                    .and_then(|q| q["quantity"].as_i64())
+            };
+            StockAtLocation {
+                location_id: text(&level["location"]["id"]),
+                name: text(&level["location"]["name"]),
+                available: quantity("available"),
+                on_hand: quantity("on_hand"),
+                committed: quantity("committed"),
+                status: None,
+            }
+        })
+        .collect();
+    let product = &variant["product"];
+    let title = match (text(&product["title"]), text(&variant["title"])) {
+        (Some(product), Some(variant)) if variant != "Default Title" => {
+            Some(format!("{product} - {variant}"))
+        }
+        (product, variant) => product.or(variant),
+    };
+    Some(StockLevel {
+        sku: sku.trim().to_string(),
+        title,
+        // Shopify does not count a variant whose stock is not tracked.
+        quantity: if tracked {
+            total(locations.iter().map(|l| l.available))
+        } else {
+            None
+        },
+        status: text(&product["status"]),
+        product_id: text(&product["id"]),
+        listing_id: text(&variant["id"]),
+        inventory_item_id: text(&item["id"]),
+        locations,
+    })
+}
+
+/// Run a GraphQL query and return its `data`, waiting out Shopify's
+/// throttling (as `graphql` does for orders).
+async fn run_query(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    query: &str,
+    variables: Value,
+) -> Result<Value, Failure> {
+    let url = format!("{base}/admin/api/{API_VERSION}/graphql.json");
+    let mut throttled = 0;
+    loop {
+        let request = http
+            .post(&url)
+            .header("X-Shopify-Access-Token", token)
+            .json(&json!({ "query": query, "variables": variables }));
+        let (status, body) = send(NAME, request).await.map_err(Failure::Api)?;
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(Failure::Unauthorized);
+        }
+        if let Some(errors) = body["errors"].as_array().filter(|e| !e.is_empty()) {
+            let throttled_now = errors
+                .iter()
+                .any(|error| error["extensions"]["code"].as_str() == Some("THROTTLED"));
+            if throttled_now && throttled < THROTTLE_RETRIES {
+                let wait = throttle_wait(&body["extensions"]["cost"]);
+                if http::time_left().is_none_or(|left| left > wait) {
+                    throttled += 1;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+            }
+            let messages: Vec<String> = errors
+                .iter()
+                .map(|error| {
+                    let code = error["extensions"]["code"].as_str().unwrap_or("error");
+                    let message = error["message"].as_str().unwrap_or("no message");
+                    format!("{code}: {message}")
+                })
+                .collect();
+            return Err(Failure::Api(upstream(NAME, messages.join("; "))));
+        }
+        if status != StatusCode::OK {
+            let detail = body["errors"].as_str().unwrap_or("no message");
+            return Err(Failure::Api(upstream(
+                NAME,
+                format!("{detail} (HTTP {})", status.as_u16()),
+            )));
+        }
+        return Ok(body["data"].clone());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Credentials and access token
 // ---------------------------------------------------------------------------
 
@@ -1173,5 +1406,47 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(Failure::Unauthorized)));
+    }
+
+    #[test]
+    fn a_variant_shows_its_available_stock() {
+        let variant = json!({
+            "id": "gid://shopify/ProductVariant/1", "sku": " SKU-1-M ", "title": "M",
+            "product": { "id": "gid://shopify/Product/9", "title": "Tee", "status": "ACTIVE" },
+            "inventoryItem": { "id": "gid://shopify/InventoryItem/5", "tracked": true,
+                "inventoryLevels": { "nodes": [
+                    { "location": { "id": "L1", "name": "Main" }, "quantities": [
+                        { "name": "available", "quantity": 7 }, { "name": "on_hand", "quantity": 8 },
+                        { "name": "committed", "quantity": 1 } ] }
+                ] } }
+        });
+        let level = stock_level(&variant).unwrap();
+        assert_eq!(level.sku, "SKU-1-M");
+        assert_eq!(level.title.as_deref(), Some("Tee - M"));
+        assert_eq!(level.quantity, Some(7));
+        assert_eq!(level.locations[0].on_hand, Some(8));
+        assert_eq!(level.locations[0].committed, Some(1));
+        assert_eq!(
+            level.inventory_item_id.as_deref(),
+            Some("gid://shopify/InventoryItem/5")
+        );
+
+        // Not tracked: Shopify does not count it.
+        let mut untracked = variant.clone();
+        untracked["inventoryItem"]["tracked"] = json!(false);
+        assert_eq!(stock_level(&untracked).unwrap().quantity, None);
+        // No SKU: cannot be matched, left out.
+        let mut no_sku = variant;
+        no_sku["sku"] = json!("");
+        assert!(stock_level(&no_sku).is_none());
+    }
+
+    #[test]
+    fn sku_searches_quote_each_sku() {
+        assert_eq!(sku_search(&[]), None);
+        assert_eq!(
+            sku_search(&["A-1".to_string(), r#"B"2"#.to_string()]).as_deref(),
+            Some(r#"sku:"A-1" OR sku:"B\"2""#)
+        );
     }
 }

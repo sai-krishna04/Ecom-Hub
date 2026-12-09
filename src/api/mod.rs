@@ -7,6 +7,7 @@ pub mod get_orders_by_date_range;
 pub mod get_orders_by_order_id;
 pub mod sellers;
 pub mod shopify_connection;
+pub mod stock;
 
 use axum::{
     Router, middleware,
@@ -43,6 +44,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/shopify/connect", post(shopify_connection::connect))
         .route("/shopify/status", get(shopify_connection::status))
         .route("/sellers", get(sellers::list))
+        .route("/stock", get(stock::handler))
         // Run in this order: the caller is identified, then counted against
         // their per-minute allowance, then given a deadline.
         .route_layer(middleware::from_fn_with_state(

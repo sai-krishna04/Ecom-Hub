@@ -18,6 +18,7 @@ pub mod http;
 pub mod order;
 pub mod request_log;
 pub mod shopify;
+pub mod stock;
 pub mod summary;
 
 use std::{
@@ -191,6 +192,25 @@ impl Marketplace {
             set_seller(order, &lookup.seller_id);
         }
         Ok(lookup)
+    }
+}
+
+impl Marketplace {
+    /// The stock one seller account's listings show (see `stock`).
+    pub async fn stock(
+        self,
+        state: &AppState,
+        tenant: &Tenant,
+        query: &stock::StockQuery,
+    ) -> Result<stock::StockPage, ApiError> {
+        let fetch = async {
+            match self {
+                Self::Amazon => amazon::stock(state, tenant, query).await,
+                Self::Flipkart => flipkart::stock(state, tenant, query).await,
+                Self::Shopify => shopify::stock(state, tenant, query).await,
+            }
+        };
+        request_log::scope(tenant, "stock", fetch).await
     }
 }
 

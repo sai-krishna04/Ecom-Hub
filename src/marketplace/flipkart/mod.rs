@@ -40,7 +40,9 @@ use serde_json::{Value, json};
 
 use super::{
     OrderList, OrderLookup, Source, Tenant, choose, day_end, day_start, expiry_in, http, ist,
-    request_log, send, still_valid, token_lock, upstream,
+    request_log, send, still_valid,
+    stock::{StockAtLocation, StockLevel, StockPage, StockQuery, total},
+    token_lock, upstream,
 };
 use crate::{crypto::Aad, entities::flipkart_cred, error::ApiError, state::AppState};
 
@@ -624,6 +626,109 @@ fn next_page_url(base: &str, next_page: &str) -> Result<String, ApiError> {
 }
 
 // ---------------------------------------------------------------------------
+// Stock
+// ---------------------------------------------------------------------------
+
+/// SKUs per listings call.
+const STOCK_BATCH: usize = 10;
+
+/// The listings of the SKUs asked for and their stock (Listings API v3).
+/// Flipkart cannot list every listing, so SKUs are required.
+///
+/// ```text
+/// GET /sellers/listings/v3/{sku},{sku},...
+/// -> { "available": { "<sku>": { product_id (FSN), listing_id, product_title,
+///        listing_status, locations: [ { id, status, inventory } ], ... } },
+///      "invalid" | "unavailable": [ ... ]   (SKUs Flipkart does not have) }
+/// ```
+pub async fn stock(
+    state: &AppState,
+    tenant: &Tenant,
+    query: &StockQuery,
+) -> Result<StockPage, ApiError> {
+    if query.skus.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Flipkart stock can only be read by SKU: give skus (at most 100)".to_string(),
+        ));
+    }
+    if let Some(sku) = query.skus.iter().find(|sku| sku.contains(',')) {
+        return Err(ApiError::BadRequest(format!("{sku:?} is not a SKU")));
+    }
+    let mut account = load_account(state, tenant).await?;
+    let mut token = access_token(state, &account).await?;
+    let base = state
+        .config
+        .flipkart_api_url
+        .trim_end_matches('/')
+        .to_string();
+    let mut page = StockPage {
+        seller_id: account.seller_id.clone(),
+        complete: true,
+        ..StockPage::default()
+    };
+    for batch in query.skus.chunks(STOCK_BATCH) {
+        if http::out_of_time() {
+            page.complete = false;
+            page.warnings
+                .push("stopped early to answer in time; ask for fewer SKUs".to_string());
+            break;
+        }
+        let mut url =
+            Url::parse(&base).map_err(|_| upstream(NAME, "the API address is not a valid URL"))?;
+        // One path segment: escaped (a SKU cannot change the path), commas kept.
+        url.path_segments_mut()
+            .map_err(|_| upstream(NAME, "the API address is not a valid URL"))?
+            .pop_if_empty()
+            .extend(["sellers", "listings", "v3", batch.join(",").as_str()]);
+        let build = |token: &str| state.http_client.get(url.clone()).bearer_auth(token);
+        let (status, body) = call(state, &mut account, &mut token, build).await?;
+        if status != StatusCode::OK {
+            return Err(api_error(status, &body));
+        }
+        let available = body["available"].as_object();
+        for sku in batch {
+            match available.and_then(|listings| listings.get(sku)) {
+                Some(listing) => page.items.push(stock_level(sku, listing)),
+                None => page.not_found.push(sku.clone()),
+            }
+        }
+    }
+    Ok(page)
+}
+
+/// One Flipkart listing in the common stock shape: the quantity is the
+/// inventory of its enabled locations.
+fn stock_level(sku: &str, listing: &Value) -> StockLevel {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let locations: Vec<StockAtLocation> = listing["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|location| StockAtLocation {
+            location_id: text(&location["id"]),
+            available: location["inventory"].as_i64(),
+            status: text(&location["status"]),
+            ..StockAtLocation::default()
+        })
+        .collect();
+    StockLevel {
+        sku: sku.to_string(),
+        title: text(&listing["product_title"]),
+        quantity: total(
+            locations
+                .iter()
+                .filter(|l| l.status.as_deref() != Some("DISABLED"))
+                .map(|l| l.available),
+        ),
+        status: text(&listing["listing_status"]),
+        product_id: text(&listing["product_id"]),
+        listing_id: text(&listing["listing_id"]),
+        locations,
+        ..StockLevel::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Credentials and access token
 // ---------------------------------------------------------------------------
 
@@ -811,5 +916,23 @@ mod tests {
             shipments[1]["details"]["deliveryAddress"]["city"],
             "Chennai"
         );
+    }
+
+    #[test]
+    fn a_listing_counts_its_enabled_locations() {
+        let listing = json!({
+            "product_id": "VESH1", "listing_id": "LSTVESH1", "product_title": "Vest",
+            "listing_status": "ACTIVE",
+            "locations": [
+                { "id": "LOC1", "status": "ENABLED", "inventory": 9 },
+                { "id": "LOC2", "status": "DISABLED", "inventory": 4 }
+            ]
+        });
+        let level = stock_level("11223_Black_L", &listing);
+        assert_eq!(level.quantity, Some(9));
+        assert_eq!(level.product_id.as_deref(), Some("VESH1"));
+        assert_eq!(level.listing_id.as_deref(), Some("LSTVESH1"));
+        assert_eq!(level.status.as_deref(), Some("ACTIVE"));
+        assert_eq!(level.locations.len(), 2);
     }
 }

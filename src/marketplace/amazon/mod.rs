@@ -36,7 +36,9 @@ use serde_json::Value;
 
 use super::{
     OrderList, OrderLookup, Source, Tenant, choose, day_end, day_start, expiry_in, http,
-    request_log, send, still_valid, token_lock, upstream, utc_text,
+    request_log, send, still_valid,
+    stock::{StockAtLocation, StockLevel, StockPage, StockQuery, total},
+    token_lock, upstream, utc_text,
 };
 use crate::{crypto::Aad, entities::amazon_cred, error::ApiError, state::AppState};
 
@@ -297,6 +299,174 @@ pub async fn order_by_id(
 }
 
 // ---------------------------------------------------------------------------
+// Stock
+// ---------------------------------------------------------------------------
+
+/// Listings per page of searchListingsItems (Amazon's most).
+const STOCK_PAGE_SIZE: usize = 20;
+
+/// Pages read in one request at most (1200 listings); the answer then says
+/// where to go on. Amazon allows about five calls a second.
+const STOCK_PAGES: usize = 60;
+
+/// The seller's listings and their stock (Listings Items API,
+/// searchListingsItems): every listing page by page, or only the SKUs asked
+/// for (20 a call).
+///
+/// ```text
+/// GET /listings/2021-08-01/items/{sellerId}
+///     ?marketplaceIds=..&includedData=summaries,fulfillmentAvailability
+///     &pageSize=20[&pageToken=..]  or  [&identifiers=SKU,SKU&identifiersType=SKU]
+/// -> { numberOfResults, pagination: { nextToken }, items: [ { sku, summaries:
+///      [ { asin, itemName, status: [..] } ], fulfillmentAvailability:
+///      [ { fulfillmentChannelCode, quantity } ] } ] }
+/// ```
+pub async fn stock(
+    state: &AppState,
+    tenant: &Tenant,
+    query: &StockQuery,
+) -> Result<StockPage, ApiError> {
+    if state.config.amazon_sandbox {
+        return Err(ApiError::BadRequest(
+            "stock cannot be read from the Amazon sandbox".to_string(),
+        ));
+    }
+    let mut account = load_account(state, tenant).await?;
+    let mut token = access_token(state, &account).await?;
+    let mut renewed = false;
+    let mut url = reqwest::Url::parse(&api_host(state, &account.region))
+        .map_err(|_| upstream(NAME, "the API address is not a valid URL"))?;
+    url.path_segments_mut()
+        .map_err(|_| upstream(NAME, "the API address is not a valid URL"))?
+        .extend([
+            "listings",
+            "2021-08-01",
+            "items",
+            account.seller_id.as_str(),
+        ]);
+
+    let mut page = StockPage {
+        seller_id: account.seller_id.clone(),
+        complete: true,
+        ..StockPage::default()
+    };
+    // The SKUs asked for, 20 a call; or every listing, page after page.
+    let batches: Vec<Option<&[String]>> = if query.skus.is_empty() {
+        vec![None]
+    } else {
+        query.skus.chunks(STOCK_PAGE_SIZE).map(Some).collect()
+    };
+    let mut next = query.page.clone();
+    let mut calls = 0;
+    for batch in batches {
+        loop {
+            if calls == STOCK_PAGES || http::out_of_time() {
+                page.complete = false;
+                page.next_page = next;
+                if batch.is_some() {
+                    page.warnings
+                        .push("stopped early to answer in time; ask for fewer SKUs".to_string());
+                }
+                return Ok(page);
+            }
+            calls += 1;
+            let mut params = vec![
+                ("marketplaceIds", account.marketplace_ids.join(",")),
+                (
+                    "includedData",
+                    "summaries,fulfillmentAvailability".to_string(),
+                ),
+                ("pageSize", STOCK_PAGE_SIZE.to_string()),
+            ];
+            match batch {
+                Some(skus) => {
+                    params.push(("identifiers", skus.join(",")));
+                    params.push(("identifiersType", "SKU".to_string()));
+                }
+                None => {
+                    if let Some(token) = &next {
+                        params.push(("pageToken", token.clone()));
+                    }
+                }
+            }
+            let request = state
+                .http_client
+                .get(url.clone())
+                .header("x-amz-access-token", &token)
+                .header("user-agent", USER_AGENT)
+                .query(&params);
+            let (status, body) = send(NAME, request).await?;
+            if let Some(fresh) = renew_if_refused(state, &mut account, status, &mut renewed).await?
+            {
+                token = fresh;
+                calls -= 1;
+                continue;
+            }
+            if status != StatusCode::OK {
+                return Err(api_error(status, &body));
+            }
+            let found: Vec<StockLevel> = body["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(stock_level)
+                .collect();
+            if let Some(skus) = batch {
+                page.not_found.extend(
+                    skus.iter()
+                        .filter(|sku| !found.iter().any(|item| &item.sku == *sku))
+                        .cloned(),
+                );
+            }
+            page.items.extend(found);
+            next = body["pagination"]["nextToken"].as_str().map(str::to_string);
+            if batch.is_some() || next.is_none() {
+                break;
+            }
+        }
+    }
+    Ok(page)
+}
+
+/// One listing of searchListingsItems in the common stock shape. The
+/// quantity is the seller's own ("DEFAULT" channel), not stock held by
+/// Amazon (FBA).
+fn stock_level(item: &Value) -> StockLevel {
+    let summary = &item["summaries"][0];
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let channels: Vec<StockAtLocation> = item["fulfillmentAvailability"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|channel| StockAtLocation {
+            location_id: text(&channel["fulfillmentChannelCode"]),
+            available: channel["quantity"].as_i64(),
+            ..StockAtLocation::default()
+        })
+        .collect();
+    let statuses: Vec<&str> = summary["status"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    StockLevel {
+        sku: text(&item["sku"]).unwrap_or_default(),
+        title: text(&summary["itemName"]),
+        quantity: total(
+            channels
+                .iter()
+                .filter(|c| c.location_id.as_deref() == Some("DEFAULT"))
+                .map(|c| c.available),
+        ),
+        status: (!statuses.is_empty()).then(|| statuses.join(",")),
+        product_id: text(&summary["asin"]),
+        locations: channels,
+        ..StockLevel::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Credentials and access token
 // ---------------------------------------------------------------------------
 
@@ -521,6 +691,30 @@ mod tests {
                 &about_data,
                 "RECIPIENT,PROCEEDS,FULFILLMENT"
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_listing_shows_the_sellers_own_stock() {
+        let item = serde_json::json!({
+            "sku": "NMTS-1-M",
+            "summaries": [{ "asin": "B0X", "itemName": "Tee", "status": ["BUYABLE", "DISCOVERABLE"] }],
+            "fulfillmentAvailability": [
+                { "fulfillmentChannelCode": "DEFAULT", "quantity": 29 },
+                { "fulfillmentChannelCode": "AMAZON_IN", "quantity": 5 }
+            ]
+        });
+        let level = stock_level(&item);
+        assert_eq!(level.sku, "NMTS-1-M");
+        assert_eq!(level.product_id.as_deref(), Some("B0X"));
+        assert_eq!(level.status.as_deref(), Some("BUYABLE,DISCOVERABLE"));
+        // FBA stock (AMAZON_IN) is Amazon's, not counted.
+        assert_eq!(level.quantity, Some(29));
+        assert_eq!(level.locations.len(), 2);
+        // No seller-fulfilled channel: no quantity, not zero.
+        assert_eq!(
+            stock_level(&serde_json::json!({ "sku": "X" })).quantity,
             None
         );
     }

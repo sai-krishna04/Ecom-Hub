@@ -77,7 +77,8 @@ const USAGE: &str = "usage:
   sellers <email>
   shopify-authorize <email> <shop>
   fetch-orders <amazon|flipkart|shopify> <email> <from> <to> [seller]
-  fetch-order <amazon|flipkart|shopify> <email> <order-id> [seller]";
+  fetch-order <amazon|flipkart|shopify> <email> <order-id> [seller]
+  fetch-stock <amazon|flipkart|shopify> <email> [sku,sku,..|all] [seller]";
 
 /// Run the command the arguments name, then exit the process on failure.
 pub async fn run(args: &[String]) {
@@ -134,6 +135,22 @@ pub async fn run(args: &[String]) {
                 marketplace,
                 email,
                 Fetch::One(order_id),
+                Some(seller),
+            )
+            .await
+        }
+        ["fetch-stock", marketplace, email] => {
+            fetch(&config, marketplace, email, Fetch::Stock("all"), None).await
+        }
+        ["fetch-stock", marketplace, email, skus] => {
+            fetch(&config, marketplace, email, Fetch::Stock(skus), None).await
+        }
+        ["fetch-stock", marketplace, email, skus, seller] => {
+            fetch(
+                &config,
+                marketplace,
+                email,
+                Fetch::Stock(skus),
                 Some(seller),
             )
             .await
@@ -681,6 +698,8 @@ enum Fetch<'a> {
     /// From and to dates, as YYYY-MM-DD.
     Range(&'a str, &'a str),
     One(&'a str),
+    /// Comma-separated SKUs, or "all" for every listing (every page).
+    Stock(&'a str),
 }
 
 async fn cli_state(config: &Arc<AppConfig>, db: DatabaseConnection) -> Result<AppState, Error> {
@@ -740,6 +759,38 @@ async fn fetch(
                 "seller_id": lookup.seller_id,
                 "found": lookup.order.is_some(),
                 "order": lookup.order,
+            })
+        }
+        Fetch::Stock(skus) => {
+            let skus = if skus == "all" { "" } else { skus };
+            let mut query = crate::marketplace::stock::StockQuery {
+                skus: crate::marketplace::stock::parse_skus(Some(skus))?,
+                page: None,
+            };
+            // Every page, one after another (the terminal has no deadline,
+            // but each answer stops at the page limit).
+            let mut items = Vec::new();
+            let mut not_found = Vec::new();
+            let mut warnings = Vec::new();
+            let seller_id = loop {
+                let page = marketplace
+                    .stock(&state, &tenant, &query)
+                    .await
+                    .map_err(|err| err.parts().1)?;
+                items.extend(page.items);
+                not_found.extend(page.not_found);
+                warnings.extend(page.warnings);
+                match page.next_page {
+                    Some(next) if !page.complete => query.page = Some(next),
+                    _ => break page.seller_id,
+                }
+            };
+            json!({
+                "seller_id": seller_id,
+                "count": items.len(),
+                "not_found": not_found,
+                "warnings": warnings,
+                "items": items,
             })
         }
     };
