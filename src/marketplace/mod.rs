@@ -233,13 +233,15 @@ pub(crate) fn choose<T>(
     seller_of: impl Fn(&T) -> String,
     wanted: Option<&str>,
 ) -> Result<T, ApiError> {
-    if let Some(wanted) = wanted.map(seller_label).filter(|w| !w.is_empty()) {
+    if let Some(asked) = wanted.map(str::trim).filter(|w| !w.is_empty()) {
+        let wanted = seller_label(asked);
         return accounts
             .into_iter()
             .find(|account| seller_of(account).eq_ignore_ascii_case(&wanted))
             .ok_or_else(|| {
+                // As the caller wrote it (the comparison ignores case).
                 ApiError::NotConnected(format!(
-                    "{marketplace}: seller {wanted} is not connected for this organization"
+                    "{marketplace}: seller {asked} is not connected for this organization"
                 ))
             });
     }
