@@ -52,8 +52,13 @@ impl AppConfig {
             .parse::<u16>()
             .expect("APP_PORT must be a number between 0 and 65535");
 
+        let environment = env::var("APP_ENV").unwrap_or_else(|_| "development".to_string());
         let server_host = env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let amazon_sandbox = flag("AMAZON_SANDBOX");
         let shopify_mock = flag("SHOPIFY_MOCK");
+        if let Err(err) = validate_environment(&environment, shopify_mock, amazon_sandbox) {
+            panic!("{err}");
+        }
         // This server's own address, as seen from this machine.
         let local_url = match server_host.as_str() {
             "0.0.0.0" | "::" => format!("http://127.0.0.1:{server_port}"),
@@ -62,14 +67,14 @@ impl AppConfig {
 
         Self {
             app_name: env::var("APP_NAME").unwrap_or_else(|_| "Marketplace Middleware".to_string()),
-            environment: env::var("APP_ENV").unwrap_or_else(|_| "development".to_string()),
+            environment,
             server_host,
             server_port,
             // Required, no default: it contains the database password.
             database_url: env::var("DATABASE_URL")
                 .expect("DATABASE_URL must be set (see .env.example)"),
             credential_key: credential_key(),
-            amazon_sandbox: flag("AMAZON_SANDBOX"),
+            amazon_sandbox,
             amazon_token_url: env::var("AMAZON_TOKEN_URL")
                 .unwrap_or_else(|_| "https://api.amazon.com/auth/o2/token".to_string()),
             // Unset: the host is chosen by the seller's region.
@@ -149,4 +154,67 @@ fn optional_url(name: &str) -> Option<String> {
     let value = env::var(name).ok()?;
     let value = value.trim().trim_end_matches('/');
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Refuse startup when production is accidentally paired with mock/sandbox flags.
+fn validate_environment(
+    environment: &str,
+    shopify_mock: bool,
+    amazon_sandbox: bool,
+) -> Result<(), String> {
+    if environment.trim().eq_ignore_ascii_case("production") {
+        let mut forbidden = Vec::new();
+        if shopify_mock {
+            forbidden.push("SHOPIFY_MOCK");
+        }
+        if amazon_sandbox {
+            forbidden.push("AMAZON_SANDBOX");
+        }
+        if !forbidden.is_empty() {
+            let flags = forbidden.join(" and ");
+            return Err(format!(
+                "refusing to start in production (APP_ENV={environment}) with {flags} enabled; \
+                 disable {flags} before running in production"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_environment;
+
+    #[test]
+    fn production_rejects_shopify_mock() {
+        let err = validate_environment("production", true, false).unwrap_err();
+        assert!(err.contains("SHOPIFY_MOCK"), "unexpected error: {err}");
+        assert!(!err.contains("AMAZON_SANDBOX"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn production_rejects_amazon_sandbox() {
+        let err = validate_environment("Production", false, true).unwrap_err();
+        assert!(err.contains("AMAZON_SANDBOX"), "unexpected error: {err}");
+        assert!(!err.contains("SHOPIFY_MOCK"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn production_rejects_both_mock_and_sandbox_case_insensitively() {
+        let err = validate_environment("PRODUCTION", true, true).unwrap_err();
+        assert!(err.contains("SHOPIFY_MOCK"), "unexpected error: {err}");
+        assert!(err.contains("AMAZON_SANDBOX"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn production_allows_real_marketplaces() {
+        assert!(validate_environment("production", false, false).is_ok());
+    }
+
+    #[test]
+    fn non_production_allows_mock_and_sandbox() {
+        assert!(validate_environment("development", true, true).is_ok());
+        assert!(validate_environment("staging", true, false).is_ok());
+        assert!(validate_environment("test", false, true).is_ok());
+    }
 }

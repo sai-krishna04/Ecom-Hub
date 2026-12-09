@@ -9,16 +9,17 @@ mod marketplace;
 mod schema;
 mod state;
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::StatusCode,
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 
 use crate::{config::AppConfig, state::AppState};
 
@@ -69,23 +70,32 @@ async fn main() {
         Err(err) => tracing::warn!("could not compare the database with the models: {err}"),
     }
 
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
     // Keep a raw log of marketplace requests and answers, if enabled.
-    if config.marketplace_log_days > 0 {
+    let cleanup_handle = if config.marketplace_log_days > 0 {
         marketplace::request_log::enable(db_pool.clone());
-        marketplace::request_log::clean_up_every_hour(db_pool.clone(), config.marketplace_log_days);
-    }
+        Some(marketplace::request_log::clean_up_every_hour(
+            db_pool.clone(),
+            config.marketplace_log_days,
+            shutdown_tx.subscribe(),
+        ))
+    } else {
+        None
+    };
 
     // 4. Bundle everything handlers need into AppState.
     let state = AppState {
         config,
         http_client,
-        db_pool,
+        db_pool: db_pool.clone(),
     };
 
     // 5. Build the router and attach the shared state.
     //    Everything under /api requires the caller's user ID and secret.
     let mut app = Router::new()
         .route("/health", get(health_check))
+        .route("/ready", get(readiness_check))
         .nest("/api", api::router(state.clone()))
         // Shopify OAuth: the App URL and the redirect URL. Not under /api,
         // because Shopify and the seller's browser call them.
@@ -114,13 +124,65 @@ async fn main() {
 
     tracing::info!("marketplace-middleware listening on {addr}");
 
-    axum::serve(listener, app).await.expect("server error");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("server error");
+
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = cleanup_handle {
+        match tokio::time::timeout(Duration::from_secs(5), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!("marketplace request log clean-up task failed: {err}")
+            }
+            Err(_) => {
+                tracing::warn!("timed out waiting for marketplace request log clean-up task")
+            }
+        }
+    }
+    db_pool.close().await;
+    tracing::info!("shutdown complete");
+}
+
+const READY_TIMEOUT: Duration = Duration::from_secs(3);
+
+// Wait for Ctrl+C (SIGINT) or SIGTERM (on Unix) to start graceful shutdown.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!("failed to install Ctrl+C handler: {err}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                tracing::error!("failed to install SIGTERM handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT (Ctrl+C), starting graceful shutdown"),
+        _ = terminate => tracing::info!("received SIGTERM, starting graceful shutdown"),
+    }
 }
 
 // Handler for GET /health: reports that the service is up, which build is
 // running, and which build of the frontend files is on disk (see xtask).
 async fn health_check() -> Json<Value> {
-    let assets_version = std::fs::read_to_string("frontend/dist/version.txt")
+    let assets_version = tokio::fs::read_to_string("frontend/dist/version.txt")
+        .await
         .ok()
         .map(|version| version.trim().to_string());
     Json(json!({
@@ -128,6 +190,56 @@ async fn health_check() -> Json<Value> {
         "version": env!("APP_VERSION"),
         "assets_version": assets_version,
     }))
+}
+
+// Handler for GET /ready: checks that the database responds within 3 seconds.
+async fn readiness_check(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    readiness_response(
+        async {
+            sqlx::query("SELECT 1")
+                .execute(&state.db_pool)
+                .await
+                .map(|_| ())
+        },
+        READY_TIMEOUT,
+    )
+    .await
+}
+
+async fn readiness_response<F, E>(probe: F, timeout: Duration) -> (StatusCode, Json<Value>)
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, probe).await {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "version": env!("APP_VERSION"),
+            })),
+        ),
+        Ok(Err(err)) => {
+            tracing::warn!("readiness check failed: {err}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "not_ready",
+                    "error": "database unavailable",
+                })),
+            )
+        }
+        Err(_) => {
+            tracing::warn!("readiness check timed out after {}s", timeout.as_secs());
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "not_ready",
+                    "error": "database unavailable",
+                })),
+            )
+        }
+    }
 }
 
 // Handler for GET /api/info: reads app name and environment from shared state.
@@ -165,4 +277,56 @@ struct NewOrder {
 // Json extractor: parses the request body into a NewOrder.
 async fn demo_json(Json(order): Json<NewOrder>) -> Json<NewOrder> {
     Json(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn readiness_returns_200_when_database_responds() {
+        let (status, Json(body)) =
+            readiness_response(async { Ok::<(), &str>(()) }, Duration::from_secs(3)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "status": "ready",
+                "version": env!("APP_VERSION"),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_returns_503_without_leaking_database_error() {
+        let raw_error = "password authentication failed for user secret_db_user";
+        let (status, Json(body)) =
+            readiness_response(async { Err::<(), &str>(raw_error) }, Duration::from_secs(3)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            json!({
+                "status": "not_ready",
+                "error": "database unavailable",
+            })
+        );
+        assert!(!body.to_string().contains("secret_db_user"));
+    }
+
+    #[tokio::test]
+    async fn readiness_returns_503_on_timeout() {
+        let (status, Json(body)) = readiness_response(
+            std::future::pending::<Result<(), &str>>(),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            json!({
+                "status": "not_ready",
+                "error": "database unavailable",
+            })
+        );
+    }
 }
