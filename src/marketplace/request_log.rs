@@ -31,7 +31,10 @@ use reqwest::header::HeaderMap;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
 use serde_json::{Map, Value};
 use sqlx::PgPool;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
 
 use crate::entities::marketplace_request_log as log_row;
 
@@ -114,19 +117,64 @@ const DELETE_BATCH: i64 = 5000;
 /// Delete rows older than `days`, now and then every hour, in small batches.
 /// Only one server process does it at a time (an advisory lock); the others
 /// skip that round.
-pub fn clean_up_every_hour(pool: PgPool, days: u32) {
-    tokio::spawn(async move {
-        loop {
-            match clean_up(&pool, days).await {
-                Ok(0) => {}
-                Ok(deleted) => tracing::info!(
-                    "marketplace request log: removed {deleted} row(s) older than {days} days"
-                ),
-                Err(err) => tracing::warn!("marketplace request log: clean-up failed: {err}"),
+///
+/// Stops when `shutdown_rx` turns true (or its sender is dropped). A clean-up
+/// already running is let finish: cut off mid-way, its connection would go
+/// back to the pool still holding the advisory lock.
+pub fn clean_up_every_hour(
+    pool: PgPool,
+    days: u32,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(run_cleanup_loop(
+        Duration::from_secs(3600),
+        shutdown_rx,
+        move || {
+            let pool = pool.clone();
+            async move {
+                match clean_up(&pool, days).await {
+                    Ok(0) => {}
+                    Ok(deleted) => tracing::info!(
+                        "marketplace request log: removed {deleted} row(s) older than {days} days"
+                    ),
+                    Err(err) => tracing::warn!("marketplace request log: clean-up failed: {err}"),
+                }
             }
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+        },
+    ))
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
         }
-    });
+    }
+}
+
+/// Run `run_once`, then wait `interval` (or until shutdown), and again.
+async fn run_cleanup_loop<F, Fut>(
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut run_once: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        run_once().await;
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
 }
 
 async fn clean_up(pool: &PgPool, days: u32) -> Result<u64, sqlx::Error> {
@@ -701,5 +749,52 @@ mod tests {
         let cut = cut(text);
         assert!(cut.len() < MAX_BODY + 100);
         assert!(cut.contains("[cut: "));
+    }
+
+    #[tokio::test]
+    async fn cleanup_loop_exits_promptly_on_shutdown_while_sleeping() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let handle = tokio::spawn(run_cleanup_loop(
+            Duration::from_secs(3600),
+            shutdown_rx,
+            move || {
+                let runs = Arc::clone(&counted);
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        ));
+        // The first run happens straight away; then the loop sleeps.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runs.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first clean-up should run at once");
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("the loop should wake and stop on shutdown")
+            .expect("the clean-up task should not panic");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn clean_up_every_hour_does_not_start_after_shutdown() {
+        let pool = PgPool::connect_lazy("postgres://postgres@127.0.0.1:1/unused")
+            .expect("a lazy pool needs no server");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        shutdown_tx.send(true).unwrap();
+        let handle = clean_up_every_hour(pool, 30, shutdown_rx);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("clean_up_every_hour should stop at once")
+            .expect("the clean-up task should not panic");
     }
 }

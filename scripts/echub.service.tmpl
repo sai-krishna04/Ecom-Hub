@@ -1,0 +1,26 @@
+# systemd unit template for Ecom-Hub Marketplace Middleware (`echub`).
+# Rendered automatically by `./deploy.sh` for either system or user mode.
+# Do not edit installed copies manually — re-run `./deploy.sh --no-deploy`
+# to regenerate from this template.
+
+[Unit]
+Description=Ecom-Hub Marketplace Middleware ({{SERVICE_NAME}})
+After={{AFTER_UNITS}}
+Wants=network-online.target
+
+[Service]
+Type=simple
+{{SERVICE_IDENTITY}}WorkingDirectory={{REPO_DIR}}
+EnvironmentFile={{ENV_FILE}}
+ExecStart={{BIN_PATH}}
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+NoNewPrivileges=true
+{{SYSTEM_HARDENING}}StandardOutput=journal
+StandardError=journal
+SyslogIdentifier={{SERVICE_NAME}}
+
+[Install]
+WantedBy={{WANTED_BY}}

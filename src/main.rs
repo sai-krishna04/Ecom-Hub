@@ -12,7 +12,7 @@ mod limits;
 mod marketplace;
 mod state;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -23,7 +23,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::{
     limit::RequestBodyLimitLayer,
@@ -124,14 +124,17 @@ async fn main() {
     // 4. Bundle everything handlers need into AppState.
     let state = AppState::new(config, http_client, db_pool);
 
-    // Keep a raw log of marketplace requests and answers, if enabled.
-    if state.config.marketplace_log_days > 0 {
+    // Keep a raw log of marketplace requests and answers, if enabled. The
+    // hourly clean-up stops when the server shuts down.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cleanup = (state.config.marketplace_log_days > 0).then(|| {
         marketplace::request_log::enable(state.db.clone());
         marketplace::request_log::clean_up_every_hour(
             state.db_pool.clone(),
             state.config.marketplace_log_days,
-        );
-    }
+            shutdown_rx,
+        )
+    });
 
     let app = router(state.clone());
 
@@ -156,6 +159,15 @@ async fn main() {
     .await
     .expect("server error");
     marketplace::request_log::flush().await;
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = cleanup {
+        match tokio::time::timeout(Duration::from_secs(5), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!("the request log clean-up task failed: {err}"),
+            Err(_) => tracing::warn!("timed out waiting for the request log clean-up task"),
+        }
+    }
+    state.db_pool.close().await;
     tracing::info!("stopped");
 }
 
@@ -248,20 +260,61 @@ async fn shutdown_signal() {
 
 // Handler for GET /ready: 200 once the database answers, 503 if not. For a
 // deploy script or a load balancer to wait on.
-async fn ready_check(State(state): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
-    let database = sqlx::query("SELECT 1")
-        .execute(&state.db_pool)
-        .await
-        .is_ok();
-    let status = if database {
-        axum::http::StatusCode::OK
-    } else {
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
-    };
-    (
-        status,
-        Json(json!({ "ready": database, "database": database, "version": env!("APP_VERSION") })),
+async fn ready_check(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    readiness_response(
+        async {
+            sqlx::query("SELECT 1")
+                .execute(&state.db_pool)
+                .await
+                .map(|_| ())
+        },
+        READY_TIMEOUT,
     )
+    .await
+}
+
+/// How long /ready waits for the database before answering 503.
+const READY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 200 when the probe succeeds within `timeout`, else 503. The database's
+/// own error is logged, never sent (it can name the database user).
+async fn readiness_response<F, E>(probe: F, timeout: Duration) -> (StatusCode, Json<Value>)
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let ready = match tokio::time::timeout(timeout, probe).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::warn!("readiness check failed: {err}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("readiness check timed out after {}s", timeout.as_secs());
+            false
+        }
+    };
+    if ready {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "ready": true,
+                "database": true,
+                "version": env!("APP_VERSION"),
+            })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "ready": false,
+                "database": false,
+                "error": "database unavailable",
+            })),
+        )
+    }
 }
 
 // Handler for GET /health: reports that the service is up, which build is
@@ -313,4 +366,40 @@ struct NewOrder {
 // Json extractor: parses the request body into a NewOrder.
 async fn demo_json(Json(order): Json<NewOrder>) -> Json<NewOrder> {
     Json(order)
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn readiness_returns_200_when_database_responds() {
+        let (status, Json(body)) =
+            readiness_response(async { Ok::<(), &str>(()) }, Duration::from_secs(3)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["version"], env!("APP_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn readiness_returns_503_without_leaking_database_error() {
+        let raw_error = "password authentication failed for user secret_db_user";
+        let (status, Json(body)) =
+            readiness_response(async { Err::<(), &str>(raw_error) }, Duration::from_secs(3)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "not_ready");
+        assert_eq!(body["error"], "database unavailable");
+        assert!(!body.to_string().contains("secret_db_user"));
+    }
+
+    #[tokio::test]
+    async fn readiness_returns_503_on_timeout() {
+        let (status, Json(body)) = readiness_response(
+            std::future::pending::<Result<(), &str>>(),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "not_ready");
+    }
 }
