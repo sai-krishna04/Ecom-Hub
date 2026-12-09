@@ -20,6 +20,7 @@ use std::{future::Future, sync::OnceLock, time::Duration};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
+use tokio::{sync::watch, task::JoinHandle};
 
 /// Bodies longer than this are cut (with a note saying so).
 const MAX_BODY: usize = 1024 * 1024;
@@ -33,28 +34,75 @@ pub fn enable(pool: PgPool) {
     let _ = STORE.set(pool);
 }
 
-/// Delete rows older than `days`, now and then every hour.
-pub fn clean_up_every_hour(pool: PgPool, days: u32) {
-    tokio::spawn(async move {
-        loop {
-            let deleted = sqlx::query(
-                "DELETE FROM marketplace_request_log
-                  WHERE created_at < now() - make_interval(days => $1)",
-            )
-            .bind(days as i32)
-            .execute(&pool)
-            .await;
-            match deleted {
-                Ok(done) if done.rows_affected() > 0 => tracing::info!(
-                    "marketplace request log: removed {} row(s) older than {days} days",
-                    done.rows_affected()
-                ),
-                Ok(_) => {}
-                Err(err) => tracing::warn!("marketplace request log: clean-up failed: {err}"),
+/// Delete rows older than `days`, now and then every hour, until `shutdown_rx`
+/// signals shutdown (or its sender is dropped).
+pub fn clean_up_every_hour(
+    pool: PgPool,
+    days: u32,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(run_cleanup_loop(
+        Duration::from_secs(3600),
+        shutdown_rx,
+        move || {
+            let pool = pool.clone();
+            async move {
+                let deleted = sqlx::query(
+                    "DELETE FROM marketplace_request_log
+                      WHERE created_at < now() - make_interval(days => $1)",
+                )
+                .bind(days as i32)
+                .execute(&pool)
+                .await;
+                match deleted {
+                    Ok(done) if done.rows_affected() > 0 => tracing::info!(
+                        "marketplace request log: removed {} row(s) older than {days} days",
+                        done.rows_affected()
+                    ),
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!("marketplace request log: clean-up failed: {err}")
+                    }
+                }
             }
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+        },
+    ))
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
         }
-    });
+    }
+}
+
+async fn run_cleanup_loop<F, Fut>(
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut run_once: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            _ = run_once() => {}
+        }
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
 }
 
 /// Who and what the calls inside `scope` are for.
@@ -396,5 +444,60 @@ mod tests {
         let cut = cut(text);
         assert!(cut.len() < MAX_BODY + 100);
         assert!(cut.contains("[cut: "));
+    }
+
+    #[tokio::test]
+    async fn cleanup_loop_exits_promptly_on_shutdown_while_sleeping() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (first_run_tx, first_run_rx) = tokio::sync::oneshot::channel();
+        let first_run_tx = Arc::new(tokio::sync::Mutex::new(Some(first_run_tx)));
+
+        let runs_clone = Arc::clone(&runs);
+        let handle = tokio::spawn(run_cleanup_loop(
+            Duration::from_secs(3600),
+            shutdown_rx,
+            move || {
+                let runs = Arc::clone(&runs_clone);
+                let first_run_tx = Arc::clone(&first_run_tx);
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    if let Some(tx) = first_run_tx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), first_run_rx)
+            .await
+            .expect("first cleanup run should complete")
+            .expect("oneshot should not drop");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("cleanup loop should wake and exit promptly on shutdown")
+            .expect("cleanup task should not panic");
+    }
+
+    #[tokio::test]
+    async fn clean_up_every_hour_cancels_cleanly_on_shutdown() {
+        let pool = PgPool::connect_lazy("postgres://postgres@127.0.0.1:1/unused")
+            .expect("lazy pool creation should succeed");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = clean_up_every_hour(pool, 30, shutdown_rx);
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("clean_up_every_hour should exit promptly on shutdown")
+            .expect("clean_up_every_hour task should not panic");
     }
 }

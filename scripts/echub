@@ -1,0 +1,1714 @@
+#!/usr/bin/env bash
+# =============================================================================
+# echub — Ecom-Hub Marketplace Middleware Operations & Deployment CLI
+# =============================================================================
+# Pure bash + standard Linux utilities (zero Docker/Python/Node dependencies).
+# Works seamlessly in both system mode (/etc/echub/deploy.env, /opt/echub) and
+# user mode (~/.config/echub/deploy.env, ~/.local/share/echub).
+#
+# Security guarantee: secrets, DATABASE_URL credentials, and CREDENTIAL_KEY are
+# NEVER printed to stdout, stderr, or logs.
+# =============================================================================
+
+set -euo pipefail
+
+# -----------------------------------------------------------------------------
+# 1. Capture caller environment overrides before loading config / .env files
+# -----------------------------------------------------------------------------
+readonly _OV_ECHUB_CONFIG="${ECHUB_CONFIG:-}"
+readonly _OV_ECHUB_PREFIX="${ECHUB_PREFIX:-}"
+readonly _OV_ECHUB_MODE="${ECHUB_MODE:-}"
+readonly _OV_ECHUB_REPO_DIR="${ECHUB_REPO_DIR:-}"
+readonly _OV_ECHUB_INSTALL_DIR="${ECHUB_INSTALL_DIR:-}"
+readonly _OV_ECHUB_ENV_FILE="${ECHUB_ENV_FILE:-}"
+readonly _OV_ECHUB_BACKUP_DIR="${ECHUB_BACKUP_DIR:-}"
+readonly _OV_ECHUB_BACKUP_KEEP="${ECHUB_BACKUP_KEEP:-}"
+readonly _OV_ECHUB_SERVICE_NAME="${ECHUB_SERVICE_NAME:-}"
+readonly _OV_ECHUB_SERVICE_USER="${ECHUB_SERVICE_USER:-}"
+readonly _OV_ECHUB_HEALTH_TIMEOUT="${ECHUB_HEALTH_TIMEOUT:-}"
+readonly _OV_ECHUB_NO_SYSTEMD="${ECHUB_NO_SYSTEMD:-}"
+readonly _OV_ECHUB_SKIP_DB_CHECK="${ECHUB_SKIP_DB_CHECK:-}"
+readonly _OV_ECHUB_TEST_BIN_SRC="${ECHUB_TEST_BIN_SRC:-}"
+
+# -----------------------------------------------------------------------------
+# 2. Output & Logging Helpers (secret-safe)
+# -----------------------------------------------------------------------------
+log_info()  { printf '[echub] %s\n' "$*"; }
+log_ok()    { printf '[echub] [OK] %s\n' "$*"; }
+log_warn()  { printf '[echub] [WARN] %s\n' "$*" >&2; }
+log_err()   { printf '[echub] [ERROR] %s\n' "$*" >&2; }
+die()       { log_err "$*"; exit 1; }
+
+# Strip any postgres(ql):// credential URIs before showing tool error output.
+sanitize_output() {
+  sed -E 's#postgres(ql)?://[^[:space:]"'\'']+#postgres://***#g'
+}
+
+# -----------------------------------------------------------------------------
+# 3. Safe KEY=VALUE Loader (never uses `source` or `eval`)
+# -----------------------------------------------------------------------------
+# Parses a dotenv-style file line by line without executing any shell syntax.
+# When mode is "defaults", existing non-empty variables are NOT overwritten.
+load_kv_file() {
+  local file="$1"
+  local mode="${2:-override}"
+  local line key val first last
+
+  [[ -r "$file" ]] || return 1
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # Strip trailing CR (CRLF compatibility).
+    line="${line%$'\r'}"
+
+    # Trim leading whitespace.
+    line="${line#"${line%%[![:space:]]*}"}"
+
+    # Skip blank lines and comments.
+    [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+
+    # Strip optional leading "export ".
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="${line#export}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+
+    # Must contain '='.
+    [[ "$line" == *"="* ]] || continue
+
+    key="${line%%=*}"
+    val="${line#*=}"
+
+    # Trim trailing whitespace from key.
+    key="${key%"${key##*[![:space:]]}"}"
+
+    # Validate shell identifier syntax for key.
+    if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      continue
+    fi
+
+    # Trim leading whitespace from value before quote detection.
+    val="${val#"${val%%[![:space:]]*}"}"
+
+    # Strip matching surrounding single or double quotes (literally, no eval).
+    if (( ${#val} >= 2 )); then
+      first="${val:0:1}"
+      last="${val: -1}"
+      if [[ "$first" == "'" && "$last" == "'" ]]; then
+        val="${val:1:${#val}-2}"
+      elif [[ "$first" == '"' && "$last" == '"' ]]; then
+        val="${val:1:${#val}-2}"
+      else
+        # Unquoted value: trim trailing whitespace.
+        val="${val%"${val##*[![:space:]]}"}"
+      fi
+    else
+      val="${val%"${val##*[![:space:]]}"}"
+    fi
+
+    if [[ "$mode" == "defaults" ]]; then
+      if [[ -n "${!key:-}" ]]; then
+        continue
+      fi
+    fi
+
+    printf -v "$key" '%s' "$val"
+    export "${key?}"
+  done < "$file"
+}
+
+# Re-apply explicit caller ECHUB_* overrides so CLI env vars always win.
+apply_caller_overrides() {
+  [[ -n "$_OV_ECHUB_CONFIG" ]]         && ECHUB_CONFIG="$_OV_ECHUB_CONFIG"
+  [[ -n "$_OV_ECHUB_PREFIX" ]]         && ECHUB_PREFIX="$_OV_ECHUB_PREFIX"
+  [[ -n "$_OV_ECHUB_MODE" ]]           && ECHUB_MODE="$_OV_ECHUB_MODE"
+  [[ -n "$_OV_ECHUB_REPO_DIR" ]]       && ECHUB_REPO_DIR="$_OV_ECHUB_REPO_DIR"
+  [[ -n "$_OV_ECHUB_INSTALL_DIR" ]]    && ECHUB_INSTALL_DIR="$_OV_ECHUB_INSTALL_DIR"
+  [[ -n "$_OV_ECHUB_ENV_FILE" ]]       && ECHUB_ENV_FILE="$_OV_ECHUB_ENV_FILE"
+  [[ -n "$_OV_ECHUB_BACKUP_DIR" ]]     && ECHUB_BACKUP_DIR="$_OV_ECHUB_BACKUP_DIR"
+  [[ -n "$_OV_ECHUB_BACKUP_KEEP" ]]    && ECHUB_BACKUP_KEEP="$_OV_ECHUB_BACKUP_KEEP"
+  [[ -n "$_OV_ECHUB_SERVICE_NAME" ]]   && ECHUB_SERVICE_NAME="$_OV_ECHUB_SERVICE_NAME"
+  [[ -n "$_OV_ECHUB_SERVICE_USER" ]]   && ECHUB_SERVICE_USER="$_OV_ECHUB_SERVICE_USER"
+  [[ -n "$_OV_ECHUB_HEALTH_TIMEOUT" ]] && ECHUB_HEALTH_TIMEOUT="$_OV_ECHUB_HEALTH_TIMEOUT"
+  [[ -n "$_OV_ECHUB_NO_SYSTEMD" ]]     && ECHUB_NO_SYSTEMD="$_OV_ECHUB_NO_SYSTEMD"
+  [[ -n "$_OV_ECHUB_SKIP_DB_CHECK" ]]  && ECHUB_SKIP_DB_CHECK="$_OV_ECHUB_SKIP_DB_CHECK"
+  [[ -n "$_OV_ECHUB_TEST_BIN_SRC" ]]   && ECHUB_TEST_BIN_SRC="$_OV_ECHUB_TEST_BIN_SRC"
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# 4. Configuration Discovery & Path Resolution
+# -----------------------------------------------------------------------------
+load_config() {
+  # Determine deploy.env path.
+  if [[ -n "$_OV_ECHUB_CONFIG" ]]; then
+    ECHUB_CONFIG="$_OV_ECHUB_CONFIG"
+  elif [[ -n "$_OV_ECHUB_PREFIX" && -r "${_OV_ECHUB_PREFIX}/etc/echub/deploy.env" ]]; then
+    ECHUB_CONFIG="${_OV_ECHUB_PREFIX}/etc/echub/deploy.env"
+  elif [[ -r "/etc/echub/deploy.env" ]]; then
+    ECHUB_CONFIG="/etc/echub/deploy.env"
+  elif [[ -r "${HOME}/.config/echub/deploy.env" ]]; then
+    ECHUB_CONFIG="${HOME}/.config/echub/deploy.env"
+  else
+    ECHUB_CONFIG=""
+  fi
+
+  if [[ -n "$ECHUB_CONFIG" && -r "$ECHUB_CONFIG" ]]; then
+    load_kv_file "$ECHUB_CONFIG" "defaults"
+  fi
+
+  # Infer mode if not configured.
+  if [[ -z "${ECHUB_MODE:-}" ]]; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      ECHUB_MODE="system"
+    else
+      ECHUB_MODE="user"
+    fi
+  fi
+
+  # Infer default paths based on ECHUB_PREFIX or ECHUB_MODE.
+  if [[ -n "${ECHUB_PREFIX:-}" ]]; then
+    ECHUB_INSTALL_DIR="${ECHUB_INSTALL_DIR:-${ECHUB_PREFIX}/share/echub}"
+    ECHUB_BACKUP_DIR="${ECHUB_BACKUP_DIR:-${ECHUB_PREFIX}/backups}"
+  elif [[ "$ECHUB_MODE" == "system" ]]; then
+    ECHUB_INSTALL_DIR="${ECHUB_INSTALL_DIR:-/opt/echub}"
+    ECHUB_BACKUP_DIR="${ECHUB_BACKUP_DIR:-/var/backups/echub}"
+  else
+    ECHUB_INSTALL_DIR="${ECHUB_INSTALL_DIR:-${HOME}/.local/share/echub}"
+    ECHUB_BACKUP_DIR="${ECHUB_BACKUP_DIR:-${HOME}/.local/share/echub/backups}"
+  fi
+
+  ECHUB_REPO_DIR="${ECHUB_REPO_DIR:-$(pwd)}"
+  ECHUB_ENV_FILE="${ECHUB_ENV_FILE:-${ECHUB_REPO_DIR}/.env}"
+  ECHUB_SERVICE_NAME="${ECHUB_SERVICE_NAME:-echub}"
+  ECHUB_SERVICE_NAME="${ECHUB_SERVICE_NAME%.service}"
+  ECHUB_SERVICE_USER="${ECHUB_SERVICE_USER:-$(id -un)}"
+  ECHUB_HEALTH_TIMEOUT="${ECHUB_HEALTH_TIMEOUT:-25}"
+  ECHUB_BACKUP_KEEP="${ECHUB_BACKUP_KEEP:-14}"
+  ECHUB_NO_SYSTEMD="${ECHUB_NO_SYSTEMD:-0}"
+  ECHUB_SKIP_DB_CHECK="${ECHUB_SKIP_DB_CHECK:-0}"
+
+  # Load repo .env if readable (app vars + optional ECHUB_* overrides in .env).
+  if [[ -r "$ECHUB_ENV_FILE" ]]; then
+    load_kv_file "$ECHUB_ENV_FILE" "override"
+  fi
+
+  # Caller environment overrides always win over deploy.env and .env.
+  apply_caller_overrides
+
+  # Normalize service name again in case overridden.
+  ECHUB_SERVICE_NAME="${ECHUB_SERVICE_NAME%.service}"
+
+  # Ensure Cargo/Rust installed under service user's home is visible when run via sudo.
+  if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+    local user_home=""
+    if [[ -n "${ECHUB_SERVICE_USER:-}" && "$ECHUB_SERVICE_USER" != "root" ]]; then
+      user_home="$(getent passwd "$ECHUB_SERVICE_USER" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    if [[ -n "$user_home" && -d "${user_home}/.cargo/bin" ]]; then
+      PATH="${user_home}/.cargo/bin:${PATH}"
+      export PATH
+    elif [[ -d "${HOME}/.cargo/bin" ]]; then
+      PATH="${HOME}/.cargo/bin:${PATH}"
+      export PATH
+    fi
+  fi
+
+  # Derived paths inside ECHUB_INSTALL_DIR.
+  BIN_DIR="${ECHUB_INSTALL_DIR}/bin"
+  LIVE_BIN="${BIN_DIR}/marketplace-middleware"
+  PREV_BIN="${BIN_DIR}/marketplace-middleware.prev"
+  STAGED_BIN="${BIN_DIR}/marketplace-middleware.new"
+  CURRENT_REV_FILE="${BIN_DIR}/current.rev"
+  PREV_REV_FILE="${BIN_DIR}/prev.rev"
+  LOCK_FILE="${ECHUB_INSTALL_DIR}/deploy.lock"
+  PID_FILE="${ECHUB_INSTALL_DIR}/${ECHUB_SERVICE_NAME}.pid"
+  NO_SYSTEMD_LOG="${ECHUB_INSTALL_DIR}/${ECHUB_SERVICE_NAME}.log"
+}
+
+# -----------------------------------------------------------------------------
+# 5. Semver & Validation Helpers
+# -----------------------------------------------------------------------------
+normalize_semver() {
+  local v="$1"
+  # Strip leading 'v' and any pre-release/build suffix.
+  v="${v#v}"
+  v="${v%%-*}"
+  v="${v%%+*}"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then
+    printf '%s.0.0\n' "$v"
+  elif [[ "$v" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    printf '%s.0\n' "$v"
+  else
+    printf '%s\n' "$v"
+  fi
+}
+
+version_ge() {
+  local have want
+  have="$(normalize_semver "$1")"
+  want="$(normalize_semver "$2")"
+  [[ "$(printf '%s\n%s\n' "$want" "$have" | sort -V | head -n1)" == "$want" ]]
+}
+
+# Reads `rust-version = "..."` under [package] in Cargo.toml, defaulting to 1.88.0.
+get_min_rust_version() {
+  local cargo_toml="${1:-${ECHUB_REPO_DIR}/Cargo.toml}"
+  local in_pkg=0 line val=""
+
+  if [[ -r "$cargo_toml" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      if [[ "$line" =~ ^[[:space:]]*\[package\][[:space:]]*$ ]]; then
+        in_pkg=1
+        continue
+      elif [[ "$line" =~ ^[[:space:]]*\[ ]]; then
+        in_pkg=0
+        continue
+      fi
+      if (( in_pkg )) && [[ "$line" =~ ^[[:space:]]*rust-version[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
+        val="${BASH_REMATCH[1]}"
+        break
+      fi
+    done < "$cargo_toml"
+  fi
+
+  if [[ -z "$val" ]]; then
+    val="1.88.0"
+  fi
+  normalize_semver "$val"
+}
+
+is_truthy() {
+  local v="${1:-}"
+  v="${v,,}"
+  [[ "$v" == "true" || "$v" == "1" || "$v" == "yes" ]]
+}
+
+is_production_env() {
+  local env="${APP_ENV:-development}"
+  env="${env,,}"
+  [[ "$env" == "production" || "$env" == "prod" ]]
+}
+
+probe_host_for_app() {
+  local host="${APP_HOST:-127.0.0.1}"
+  case "$host" in
+    0.0.0.0|::|"[::]"|"")
+      printf '127.0.0.1\n'
+      ;;
+    *)
+      printf '%s\n' "$host"
+      ;;
+  esac
+}
+
+# Validate .env values without ever printing secret values.
+# Returns 0 on success, 1 on failure (prints all findings).
+validate_env() {
+  local failures=0
+
+  if [[ ! -r "$ECHUB_ENV_FILE" ]]; then
+    log_err "Environment file not found or unreadable: ${ECHUB_ENV_FILE}"
+    return 1
+  fi
+
+  # APP_HOST defaults to 127.0.0.1
+  APP_HOST="${APP_HOST:-127.0.0.1}"
+  export APP_HOST
+
+  # APP_PORT: required, numeric 1..65535
+  if [[ -z "${APP_PORT:-}" ]]; then
+    log_err "APP_PORT is not set in ${ECHUB_ENV_FILE}"
+    failures=$((failures + 1))
+  elif [[ ! "$APP_PORT" =~ ^[0-9]+$ ]]; then
+    log_err "APP_PORT must be a number between 1 and 65535 (got invalid value)"
+    failures=$((failures + 1))
+  else
+    local port_num=$((10#$APP_PORT))
+    if (( port_num < 1 || port_num > 65535 )); then
+      log_err "APP_PORT must be in range 1..65535 (got ${port_num})"
+      failures=$((failures + 1))
+    fi
+  fi
+
+  # DATABASE_URL: required (never print its value!)
+  if [[ -z "${DATABASE_URL:-}" ]]; then
+    log_err "DATABASE_URL is not set in ${ECHUB_ENV_FILE}"
+    failures=$((failures + 1))
+  fi
+
+  # CREDENTIAL_KEY: required, 64 hex chars (32 bytes)
+  if [[ -z "${CREDENTIAL_KEY:-}" ]]; then
+    log_err "CREDENTIAL_KEY is not set in ${ECHUB_ENV_FILE} (generate with: openssl rand -hex 32)"
+    failures=$((failures + 1))
+  elif [[ ! "$CREDENTIAL_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    log_err "CREDENTIAL_KEY must be exactly 64 hexadecimal characters (32 bytes)"
+    failures=$((failures + 1))
+  fi
+
+  # Production safety guards
+  if is_production_env; then
+    if [[ "${CREDENTIAL_KEY:-}" =~ ^0{64}$ ]]; then
+      log_err "CREDENTIAL_KEY must not be all zeros when APP_ENV=${APP_ENV}"
+      failures=$((failures + 1))
+    fi
+    if is_truthy "${SHOPIFY_MOCK:-}"; then
+      log_err "SHOPIFY_MOCK=true is forbidden when APP_ENV=${APP_ENV}"
+      failures=$((failures + 1))
+    fi
+    if is_truthy "${AMAZON_SANDBOX:-}"; then
+      log_err "AMAZON_SANDBOX=true is forbidden when APP_ENV=${APP_ENV}"
+      failures=$((failures + 1))
+    fi
+  fi
+
+  return $((failures > 0 ? 1 : 0))
+}
+
+# Check Rust toolchain against Cargo.toml `rust-version`.
+check_rust_toolchain() {
+  local required rustc_raw cargo_raw rustc_ver cargo_ver
+  required="$(get_min_rust_version "${ECHUB_REPO_DIR}/Cargo.toml")"
+
+  if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+    log_err "Rust toolchain (rustc/cargo) not found on PATH (minimum required: ${required})."
+    log_err "Install rustup: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+    log_err "Or update an existing toolchain: rustup update stable"
+    return 1
+  fi
+
+  rustc_raw="$(rustc --version 2>/dev/null || true)"
+  cargo_raw="$(cargo --version 2>/dev/null || true)"
+  rustc_ver="$(printf '%s\n' "$rustc_raw" | awk '{print $2}')"
+  cargo_ver="$(printf '%s\n' "$cargo_raw" | awk '{print $2}')"
+
+  if [[ -z "$rustc_ver" ]] || ! version_ge "$rustc_ver" "$required"; then
+    log_err "rustc ${rustc_ver:-unknown} is older than minimum required ${required} (from Cargo.toml)."
+    log_err "Update with: rustup update stable"
+    return 1
+  fi
+
+  if [[ -z "$cargo_ver" ]] || ! version_ge "$cargo_ver" "$required"; then
+    log_err "cargo ${cargo_ver:-unknown} is older than minimum required ${required} (from Cargo.toml)."
+    log_err "Update with: rustup update stable"
+    return 1
+  fi
+
+  return 0
+}
+
+# Check PostgreSQL reachability & version >= 14 (never prints DATABASE_URL).
+check_postgres() {
+  if ! command -v psql >/dev/null 2>&1; then
+    log_err "psql is not installed; install postgresql-client to verify database connectivity."
+    return 1
+  fi
+
+  local ver_num err_file err_msg major
+  err_file="$(mktemp)"
+  if ! ver_num="$(PGCONNECT_TIMEOUT=5 psql "$DATABASE_URL" -Atc "SHOW server_version_num;" 2>"$err_file")"; then
+    err_msg="$(sanitize_output < "$err_file" | head -n 3)"
+    rm -f "$err_file"
+    log_err "Cannot connect to PostgreSQL (check DATABASE_URL in ${ECHUB_ENV_FILE})."
+    [[ -n "$err_msg" ]] && log_err "psql detail: ${err_msg}"
+    return 1
+  fi
+  rm -f "$err_file"
+
+  ver_num="${ver_num//[[:space:]]/}"
+  if [[ ! "$ver_num" =~ ^[0-9]+$ ]]; then
+    log_err "Unexpected PostgreSQL server_version_num response."
+    return 1
+  fi
+
+  major=$((10#$ver_num / 10000))
+  if (( 10#$ver_num < 140000 )); then
+    log_err "PostgreSQL version ${major} detected; version >= 14 is required."
+    return 1
+  fi
+
+  PG_DETECTED_MAJOR="$major"
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# 6. Service Management Abstraction (systemd + ECHUB_NO_SYSTEMD test runner)
+# -----------------------------------------------------------------------------
+systemctl_cmd() {
+  if [[ "$ECHUB_MODE" == "user" ]]; then
+    systemctl --user "$@"
+  else
+    systemctl "$@"
+  fi
+}
+
+journalctl_cmd() {
+  if [[ "$ECHUB_MODE" == "user" ]]; then
+    journalctl --user "$@"
+  else
+    journalctl "$@"
+  fi
+}
+
+get_service_pid() {
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    if [[ -r "$PID_FILE" ]]; then
+      local pid
+      pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+      if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        printf '%s\n' "$pid"
+        return 0
+      fi
+    fi
+    printf '0\n'
+    return 0
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    local pid
+    pid="$(systemctl_cmd show -p MainPID --value "${ECHUB_SERVICE_NAME}.service" 2>/dev/null || echo 0)"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+  fi
+  printf '0\n'
+}
+
+service_is_active() {
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    local pid
+    pid="$(get_service_pid)"
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]]
+    return $?
+  fi
+
+  systemctl_cmd is-active --quiet "${ECHUB_SERVICE_NAME}.service"
+}
+
+service_start() {
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    if service_is_active; then
+      return 0
+    fi
+    [[ -x "$LIVE_BIN" ]] || die "Binary not executable: ${LIVE_BIN}"
+    mkdir -p "$ECHUB_INSTALL_DIR"
+    (
+      cd "$ECHUB_REPO_DIR"
+      # Close deploy lock FD 9 so the background daemon never holds deploy.lock.
+      nohup "$LIVE_BIN" >>"$NO_SYSTEMD_LOG" 2>&1 </dev/null 9>&- &
+      echo "$!" > "$PID_FILE"
+    )
+    sleep 0.2
+    service_is_active
+    return $?
+  fi
+
+  systemctl_cmd start "${ECHUB_SERVICE_NAME}.service"
+}
+
+service_stop() {
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    local pid i
+    pid="$(get_service_pid)"
+    if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]]; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for (( i = 0; i < 30; i++ )); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$PID_FILE"
+    return 0
+  fi
+
+  systemctl_cmd stop "${ECHUB_SERVICE_NAME}.service"
+}
+
+service_restart() {
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    service_stop
+    service_start
+    return $?
+  fi
+
+  systemctl_cmd restart "${ECHUB_SERVICE_NAME}.service"
+}
+
+show_recent_logs() {
+  local lines="${1:-30}"
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    if [[ -r "$NO_SYSTEMD_LOG" ]]; then
+      tail -n "$lines" "$NO_SYSTEMD_LOG" >&2 || true
+    fi
+    return 0
+  fi
+
+  if command -v journalctl >/dev/null 2>&1; then
+    journalctl_cmd -u "${ECHUB_SERVICE_NAME}.service" -n "$lines" --no-pager >&2 || true
+  fi
+}
+
+# Check if APP_PORT is bound by a non-echub process.
+# Returns 0 if free or owned by echub; returns 1 if occupied by another process.
+check_port_available() {
+  local port="${APP_PORT:-}"
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+
+  local own_pid
+  own_pid="$(get_service_pid)"
+
+  if command -v ss >/dev/null 2>&1; then
+    local out line pid proc exe_path
+    out="$(ss -tlnpH "sport = :${port}" 2>/dev/null || true)"
+    [[ -z "$out" ]] && return 0
+
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      pid=""
+      proc=""
+      if [[ "$line" =~ users:\(\(\"([^\"]+)\",pid=([0-9]+) ]]; then
+        proc="${BASH_REMATCH[1]}"
+        pid="${BASH_REMATCH[2]}"
+      fi
+
+      if [[ -n "$pid" ]]; then
+        if [[ "$own_pid" -gt 0 && "$pid" == "$own_pid" ]]; then
+          continue
+        fi
+        exe_path="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+        if [[ "$exe_path" == "${LIVE_BIN}"* || "$exe_path" == *"marketplace-middleware"* ]]; then
+          continue
+        fi
+        log_err "Port ${port} is already in use by non-echub process '${proc:-unknown}' (PID ${pid})."
+        return 1
+      else
+        # Listener exists, but process info hidden (e.g. non-root inspecting another user's socket).
+        if service_is_active 2>/dev/null; then
+          continue
+        fi
+        log_err "Port ${port} is already bound by another process (PID hidden; run with sudo or ss -tlnp to inspect)."
+        return 1
+      fi
+    done <<< "$out"
+    return 0
+  fi
+
+  if command -v lsof >/dev/null 2>&1; then
+    local lsof_out pid="" proc="" line exe_path
+    lsof_out="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -F pc 2>/dev/null || true)"
+    [[ -z "$lsof_out" ]] && return 0
+
+    while IFS= read -r line; do
+      case "$line" in
+        p*) pid="${line#p}" ;;
+        c*)
+          proc="${line#c}"
+          if [[ "$own_pid" -gt 0 && "$pid" == "$own_pid" ]]; then
+            continue
+          fi
+          exe_path="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+          if [[ "$exe_path" == "${LIVE_BIN}"* || "$exe_path" == *"marketplace-middleware"* ]]; then
+            continue
+          fi
+          log_err "Port ${port} is already in use by non-echub process '${proc:-unknown}' (PID ${pid:-unknown})."
+          return 1
+          ;;
+      esac
+    done <<< "$lsof_out"
+    return 0
+  fi
+
+  log_warn "Neither 'ss' nor 'lsof' is installed; skipping port occupancy check on port ${port}."
+  return 0
+}
+
+# Poll GET /ready until HTTP 200 or timeout.
+wait_for_ready() {
+  local timeout="${1:-${ECHUB_HEALTH_TIMEOUT:-25}}"
+  local host url code body_file elapsed=0
+  host="$(probe_host_for_app)"
+  url="http://${host}:${APP_PORT}/ready"
+  body_file="$(mktemp)"
+
+  while (( elapsed < timeout )); do
+    if ! service_is_active 2>/dev/null; then
+      rm -f "$body_file"
+      log_err "Service '${ECHUB_SERVICE_NAME}' stopped unexpectedly while waiting for /ready."
+      return 1
+    fi
+
+    code="$(curl -sS --max-time 2 -o "$body_file" -w '%{http_code}' "$url" 2>/dev/null || echo "000")"
+    if [[ "$code" == "200" ]]; then
+      READY_LAST_URL="$url"
+      READY_LAST_BODY="$(cat "$body_file" 2>/dev/null || true)"
+      rm -f "$body_file"
+      return 0
+    fi
+
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  READY_LAST_URL="$url"
+  READY_LAST_CODE="${code:-000}"
+  rm -f "$body_file"
+  log_err "Health check timed out after ${timeout}s: GET ${url} returned HTTP ${READY_LAST_CODE}."
+  return 1
+}
+
+# Run a command as the repository owner when invoked as root via sudo so
+# Cargo/git do not leave root-owned artifacts in a user-owned checkout.
+run_in_repo() {
+  if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${ECHUB_SERVICE_USER:-}" && "$ECHUB_SERVICE_USER" != "root" ]]; then
+    local repo_owner
+    repo_owner="$(stat -c '%U' "$ECHUB_REPO_DIR" 2>/dev/null || echo root)"
+    if [[ "$repo_owner" == "$ECHUB_SERVICE_USER" ]] && command -v sudo >/dev/null 2>&1; then
+      (cd "$ECHUB_REPO_DIR" && sudo -u "$ECHUB_SERVICE_USER" -- env "PATH=${PATH}" "$@")
+      return $?
+    fi
+  fi
+  (cd "$ECHUB_REPO_DIR" && "$@")
+}
+
+# -----------------------------------------------------------------------------
+# 7. Subcommand: doctor
+# -----------------------------------------------------------------------------
+cmd_doctor() {
+  local skip_db="${ECHUB_SKIP_DB_CHECK:-0}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --skip-db-check) skip_db=1; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: echub doctor [--skip-db-check]
+Run read-only preflight checks on .env, port, Rust toolchain, PostgreSQL, binary, and systemd.
+EOF
+        return 0
+        ;;
+      *) die "Unknown option for doctor: $1" ;;
+    esac
+  done
+
+  local issues=0
+  printf '=== echub doctor ===\n'
+
+  # Config & mode
+  if [[ -n "${ECHUB_CONFIG:-}" && -r "$ECHUB_CONFIG" ]]; then
+    log_ok "Config: ${ECHUB_CONFIG} (mode=${ECHUB_MODE}, service=${ECHUB_SERVICE_NAME})"
+  else
+    log_warn "Config: deploy.env not found (using defaults: mode=${ECHUB_MODE}, repo=${ECHUB_REPO_DIR})"
+  fi
+
+  # Repo & git state
+  if [[ -d "${ECHUB_REPO_DIR}/.git" || -f "${ECHUB_REPO_DIR}/.git" ]]; then
+    local branch dirty
+    branch="$(git -C "$ECHUB_REPO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+    dirty="$(git -C "$ECHUB_REPO_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)"
+    if [[ -n "$dirty" ]]; then
+      log_warn "Repo: ${ECHUB_REPO_DIR} (branch=${branch}, tracked files have uncommitted changes)"
+    else
+      log_ok "Repo: ${ECHUB_REPO_DIR} (branch=${branch}, clean)"
+    fi
+  else
+    log_err "Repo: ${ECHUB_REPO_DIR} is not a git repository"
+    issues=$((issues + 1))
+  fi
+
+  # .env validation
+  if validate_env; then
+    log_ok ".env: valid (APP_ENV=${APP_ENV:-development}, APP_HOST=${APP_HOST}, APP_PORT=${APP_PORT})"
+  else
+    issues=$((issues + 1))
+  fi
+
+  # Port occupancy
+  if [[ "${APP_PORT:-}" =~ ^[0-9]+$ ]]; then
+    if check_port_available; then
+      log_ok "Port: ${APP_PORT} is available (or bound by ${ECHUB_SERVICE_NAME})"
+    else
+      issues=$((issues + 1))
+    fi
+  fi
+
+  # Rust toolchain
+  if check_rust_toolchain; then
+    local required rustc_ver
+    required="$(get_min_rust_version "${ECHUB_REPO_DIR}/Cargo.toml")"
+    rustc_ver="$(rustc --version | awk '{print $2}')"
+    log_ok "Rust toolchain: rustc ${rustc_ver} (>= ${required} required)"
+  else
+    issues=$((issues + 1))
+  fi
+
+  # Required CLI tools
+  local tool missing_tools=()
+  for tool in git curl sha256sum flock; do
+    command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
+  done
+  if [[ "$ECHUB_NO_SYSTEMD" != "1" ]]; then
+    command -v systemctl >/dev/null 2>&1 || missing_tools+=("systemctl")
+  fi
+  if (( ${#missing_tools[@]} > 0 )); then
+    log_err "Missing required tools: ${missing_tools[*]}"
+    issues=$((issues + 1))
+  else
+    log_ok "Core tools: git, curl, sha256sum, flock$([[ "$ECHUB_NO_SYSTEMD" != "1" ]] && echo ', systemctl') present"
+  fi
+
+  # Backup tools
+  if command -v pg_dump >/dev/null 2>&1 && command -v pg_restore >/dev/null 2>&1; then
+    log_ok "Backup tools: pg_dump and pg_restore available"
+  else
+    log_warn "Backup tools: pg_dump/pg_restore missing (install postgresql-client for backups)"
+  fi
+
+  # PostgreSQL check
+  if [[ "$skip_db" == "1" ]]; then
+    log_warn "PostgreSQL: check skipped (--skip-db-check)"
+  elif [[ -n "${DATABASE_URL:-}" ]]; then
+    if check_postgres; then
+      log_ok "PostgreSQL: reachable (major version ${PG_DETECTED_MAJOR} >= 14)"
+    else
+      issues=$((issues + 1))
+    fi
+  fi
+
+  # Installed binary & rollback binary
+  if [[ -x "$LIVE_BIN" ]]; then
+    local rev="unknown"
+    [[ -r "$CURRENT_REV_FILE" ]] && rev="$(cat "$CURRENT_REV_FILE")"
+    log_ok "Installed binary: ${LIVE_BIN} (rev: ${rev})"
+  else
+    log_warn "Installed binary: not installed yet (run 'echub deploy')"
+  fi
+
+  if [[ -x "$PREV_BIN" ]]; then
+    local prev_rev="unknown"
+    [[ -r "$PREV_REV_FILE" ]] && prev_rev="$(cat "$PREV_REV_FILE")"
+    log_ok "Rollback binary: ${PREV_BIN} (rev: ${prev_rev})"
+  else
+    log_info "Rollback binary: none yet (created on next deploy)"
+  fi
+
+  # Service status & /ready
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    if service_is_active; then
+      log_ok "Service (${ECHUB_SERVICE_NAME}, no-systemd): active (PID $(get_service_pid))"
+    else
+      log_info "Service (${ECHUB_SERVICE_NAME}, no-systemd): inactive"
+    fi
+  elif command -v systemctl >/dev/null 2>&1; then
+    local state enabled
+    state="$(systemctl_cmd is-active "${ECHUB_SERVICE_NAME}.service" 2>/dev/null || true)"
+    enabled="$(systemctl_cmd is-enabled "${ECHUB_SERVICE_NAME}.service" 2>/dev/null || true)"
+    if [[ "$state" == "active" ]]; then
+      log_ok "systemd service: ${ECHUB_SERVICE_NAME}.service is active (${enabled:-unknown})"
+      local host code
+      host="$(probe_host_for_app)"
+      code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "http://${host}:${APP_PORT}/ready" 2>/dev/null || echo "000")"
+      if [[ "$code" == "200" ]]; then
+        log_ok "Health probe: GET http://${host}:${APP_PORT}/ready -> HTTP 200"
+      else
+        log_err "Health probe: GET http://${host}:${APP_PORT}/ready -> HTTP ${code}"
+        issues=$((issues + 1))
+      fi
+    else
+      log_info "systemd service: ${ECHUB_SERVICE_NAME}.service is ${state:-inactive} (${enabled:-not-enabled})"
+    fi
+  fi
+
+  if (( issues > 0 )); then
+    log_err "Doctor found ${issues} issue(s)."
+    return 1
+  fi
+  log_ok "All doctor checks passed."
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# 8. Subcommand: migrate
+# -----------------------------------------------------------------------------
+cmd_migrate() {
+  validate_env || die "Environment validation failed."
+
+  local bin=""
+  if [[ -x "$LIVE_BIN" ]]; then
+    bin="$LIVE_BIN"
+  elif [[ -x "${ECHUB_REPO_DIR}/target/release/marketplace-middleware" ]]; then
+    bin="${ECHUB_REPO_DIR}/target/release/marketplace-middleware"
+  else
+    die "No built binary found at ${LIVE_BIN}. Run 'echub deploy' first."
+  fi
+
+  log_info "Running migrations via ${bin}..."
+  (cd "$ECHUB_REPO_DIR" && "$bin" migrate "$@")
+}
+
+# -----------------------------------------------------------------------------
+# 9. Subcommands: backup / backups / restore
+# -----------------------------------------------------------------------------
+prune_old_backups() {
+  local keep="${ECHUB_BACKUP_KEEP:-14}"
+  if [[ ! "$keep" =~ ^[0-9]+$ || "$keep" -lt 1 ]]; then
+    log_warn "Invalid ECHUB_BACKUP_KEEP='${keep}'; defaulting to 14."
+    keep=14
+  fi
+
+  local files=() f
+  # Sort newest-first by modification time (fallback lexical reverse if same mtime).
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(
+    find "$ECHUB_BACKUP_DIR" -maxdepth 1 -type f \( -name 'echub_*.dump' -o -name 'echub_*.sql.gz' \) -printf '%T@ %p\n' 2>/dev/null \
+      | sort -rn \
+      | awk '{$1=""; sub(/^ /, ""); print}'
+  )
+
+  local total="${#files[@]}"
+  if (( total <= keep )); then
+    return 0
+  fi
+
+  local idx pruned=0
+  for (( idx = keep; idx < total; idx++ )); do
+    rm -f "${files[$idx]}" "${files[$idx]}.sha256"
+    pruned=$((pruned + 1))
+  done
+  log_info "Pruned ${pruned} old backup(s) (retention ECHUB_BACKUP_KEEP=${keep})."
+}
+
+cmd_backup() {
+  local tag="" format="custom"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --tag)
+        [[ $# -ge 2 ]] || die "--tag requires a value"
+        tag="$2"; shift 2 ;;
+      --tag=*)
+        tag="${1#--tag=}"; shift ;;
+      --sql|--plain)
+        format="sql"; shift ;;
+      --format)
+        [[ $# -ge 2 ]] || die "--format requires custom or sql"
+        format="$2"; shift 2 ;;
+      --format=*)
+        format="${1#--format=}"; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: echub backup [--tag <label>] [--format custom|sql]
+Creates an atomic, checksum-verified physical PostgreSQL backup and prunes old backups.
+EOF
+        return 0
+        ;;
+      *) die "Unknown option for backup: $1" ;;
+    esac
+  done
+
+  if [[ -n "$tag" && ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    die "Backup tag must match [A-Za-z0-9._-]+ (got '${tag}')"
+  fi
+  if [[ "$format" != "custom" && "$format" != "sql" ]]; then
+    die "Unsupported backup format '${format}' (use 'custom' or 'sql')"
+  fi
+
+  [[ -n "${DATABASE_URL:-}" ]] || die "DATABASE_URL is not set in ${ECHUB_ENV_FILE}"
+  command -v pg_dump >/dev/null 2>&1 || die "pg_dump not found (install postgresql-client)"
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
+  if [[ "$format" == "custom" ]]; then
+    command -v pg_restore >/dev/null 2>&1 || die "pg_restore not found (install postgresql-client)"
+  else
+    command -v gzip >/dev/null 2>&1 || die "gzip not found"
+  fi
+
+  # Restrict permissions on backup directory and files.
+  mkdir -p "$ECHUB_BACKUP_DIR"
+  chmod 0700 "$ECHUB_BACKUP_DIR"
+
+  local ext="dump"
+  [[ "$format" == "sql" ]] && ext="sql.gz"
+
+  local ts base final_path
+  ts="$(date -u +%Y%m%d_%H%M%S)"
+  if [[ -n "$tag" ]]; then
+    base="echub_${ts}_${tag}.${ext}"
+  else
+    base="echub_${ts}.${ext}"
+  fi
+  final_path="${ECHUB_BACKUP_DIR}/${base}"
+
+  # Avoid same-second collision by waiting 1 second.
+  if [[ -e "$final_path" ]]; then
+    sleep 1
+    ts="$(date -u +%Y%m%d_%H%M%S)"
+    if [[ -n "$tag" ]]; then
+      base="echub_${ts}_${tag}.${ext}"
+    else
+      base="echub_${ts}.${ext}"
+    fi
+    final_path="${ECHUB_BACKUP_DIR}/${base}"
+  fi
+
+  local tmp_path="${final_path}.tmp.$$"
+  local sha_tmp="${final_path}.sha256.tmp.$$"
+  local err_file
+  err_file="$(mktemp)"
+
+  # Clean up temporary files on any return path and disarm the RETURN trap
+  # so outer functions (like main) do not re-trigger it.
+  local _cleanup_cmd
+  printf -v _cleanup_cmd 'rm -f %q %q %q; trap - RETURN' "$tmp_path" "$sha_tmp" "$err_file"
+  # shellcheck disable=SC2064
+  trap "$_cleanup_cmd" RETURN
+
+  log_info "Starting physical PostgreSQL backup (${format})..."
+
+  (
+    umask 077
+    if [[ "$format" == "custom" ]]; then
+      pg_dump --format=custom --compress=6 --no-owner --no-privileges --file="$tmp_path" "$DATABASE_URL" 2>"$err_file"
+    else
+      pg_dump --format=plain --no-owner --no-privileges "$DATABASE_URL" 2>"$err_file" | gzip -6 > "$tmp_path"
+    fi
+  ) || {
+    local err_msg
+    err_msg="$(sanitize_output < "$err_file" | head -n 5)"
+    log_err "pg_dump failed."
+    [[ -n "$err_msg" ]] && log_err "detail: ${err_msg}"
+    return 1
+  }
+
+  # Verify non-zero size.
+  if [[ ! -s "$tmp_path" ]]; then
+    log_err "Backup file is empty; aborting."
+    return 1
+  fi
+
+  # Verify archive structure before committing atomically.
+  if [[ "$format" == "custom" ]]; then
+    if ! pg_restore --list "$tmp_path" >/dev/null 2>"$err_file"; then
+      log_err "Backup integrity check failed (pg_restore --list)."
+      return 1
+    fi
+  else
+    if ! gzip -t "$tmp_path" 2>"$err_file"; then
+      log_err "Backup integrity check failed (gzip -t)."
+      return 1
+    fi
+  fi
+
+  chmod 0600 "$tmp_path"
+  mv -f "$tmp_path" "$final_path"
+
+  # Write SHA-256 checksum atomically.
+  (
+    umask 077
+    cd "$ECHUB_BACKUP_DIR"
+    sha256sum "$base" > "$sha_tmp"
+  )
+  chmod 0600 "$sha_tmp"
+  mv -f "$sha_tmp" "${final_path}.sha256"
+
+  local size checksum
+  size="$(du -h "$final_path" | awk '{print $1}')"
+  checksum="$(awk '{print $1}' "${final_path}.sha256")"
+
+  LAST_BACKUP_PATH="$final_path"
+  log_ok "Backup saved: ${final_path} (${size}, sha256=${checksum})"
+
+  prune_old_backups
+  return 0
+}
+
+cmd_backups() {
+  if [[ ! -d "$ECHUB_BACKUP_DIR" ]]; then
+    log_info "No backup directory found at ${ECHUB_BACKUP_DIR}."
+    return 0
+  fi
+
+  local files=() f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(
+    find "$ECHUB_BACKUP_DIR" -maxdepth 1 -type f \( -name 'echub_*.dump' -o -name 'echub_*.sql.gz' \) -printf '%T@ %p\n' 2>/dev/null \
+      | sort -rn \
+      | awk '{$1=""; sub(/^ /, ""); print}'
+  )
+
+  if (( ${#files[@]} == 0 )); then
+    log_info "No backups found in ${ECHUB_BACKUP_DIR}."
+    return 0
+  fi
+
+  printf '%-20s %-10s %-10s %s\n' "MODIFIED (UTC)" "SIZE" "CHECKSUM" "FILE"
+  local mtime size csum_status
+  for f in "${files[@]}"; do
+    mtime="$(date -u -r "$f" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'unknown')"
+    size="$(du -h "$f" | awk '{print $1}')"
+    if [[ -r "${f}.sha256" ]]; then
+      csum_status="present"
+    else
+      csum_status="missing"
+    fi
+    printf '%-20s %-10s %-10s %s\n' "$mtime" "$size" "$csum_status" "$f"
+  done
+}
+
+cmd_restore() {
+  local backup_arg="" auto_yes=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --yes|-y) auto_yes=1; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: echub restore <backup-file> [--yes]
+Verifies checksum, stops echub service, restores PostgreSQL database, restarts service, and verifies /ready.
+EOF
+        return 0
+        ;;
+      -*) die "Unknown option for restore: $1" ;;
+      *)
+        [[ -z "$backup_arg" ]] || die "Unexpected extra argument: $1"
+        backup_arg="$1"; shift ;;
+    esac
+  done
+
+  [[ -n "$backup_arg" ]] || die "Usage: echub restore <backup-file> [--yes]"
+  validate_env || die "Environment validation failed."
+
+  local backup_file="$backup_arg"
+  if [[ ! -f "$backup_file" && -f "${ECHUB_BACKUP_DIR}/${backup_arg}" ]]; then
+    backup_file="${ECHUB_BACKUP_DIR}/${backup_arg}"
+  fi
+  [[ -r "$backup_file" && -s "$backup_file" ]] || die "Backup file not found or empty: ${backup_arg}"
+
+  # Verify checksum if .sha256 exists.
+  if [[ -r "${backup_file}.sha256" ]]; then
+    command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
+    log_info "Verifying SHA-256 checksum..."
+    (
+      cd "$(dirname "$backup_file")"
+      sha256sum -c "$(basename "${backup_file}.sha256")" >/dev/null
+    ) || die "SHA-256 checksum verification FAILED for ${backup_file}! Aborting restore."
+    log_ok "SHA-256 checksum verified."
+  else
+    log_warn "No .sha256 checksum file found for ${backup_file}; proceeding with archive check only."
+  fi
+
+  local is_sql=0
+  if [[ "$backup_file" == *.sql.gz ]]; then
+    is_sql=1
+    command -v gzip >/dev/null 2>&1 || die "gzip not found"
+    command -v psql >/dev/null 2>&1 || die "psql not found"
+    gzip -t "$backup_file" || die "Corrupt gzip archive: ${backup_file}"
+  else
+    command -v pg_restore >/dev/null 2>&1 || die "pg_restore not found"
+    pg_restore --list "$backup_file" >/dev/null || die "Corrupt pg_dump archive: ${backup_file}"
+  fi
+
+  if (( ! auto_yes )); then
+    if [[ ! -t 0 ]]; then
+      die "Refusing destructive restore in non-interactive mode without --yes."
+    fi
+    printf 'WARNING: This will stop %s and overwrite the configured PostgreSQL database from:\n  %s\n' \
+      "$ECHUB_SERVICE_NAME" "$backup_file" >&2
+    printf "Type 'RESTORE' to continue: " >&2
+    local reply=""
+    read -r reply
+    [[ "$reply" == "RESTORE" ]] || die "Restore cancelled."
+  fi
+
+  log_info "Stopping ${ECHUB_SERVICE_NAME} service before restore..."
+  service_stop || true
+
+  local err_file
+  err_file="$(mktemp)"
+  log_info "Restoring database from ${backup_file}..."
+  if (( is_sql )); then
+    if ! gzip -dc "$backup_file" | psql -v ON_ERROR_STOP=1 "$DATABASE_URL" >/dev/null 2>"$err_file"; then
+      local err_msg
+      err_msg="$(sanitize_output < "$err_file" | head -n 5)"
+      rm -f "$err_file"
+      log_err "Database restore failed; service remains stopped to protect data."
+      [[ -n "$err_msg" ]] && log_err "detail: ${err_msg}"
+      return 1
+    fi
+  else
+    if ! pg_restore --clean --if-exists --no-owner --no-privileges -d "$DATABASE_URL" "$backup_file" 2>"$err_file"; then
+      local err_msg
+      err_msg="$(sanitize_output < "$err_file" | head -n 5)"
+      rm -f "$err_file"
+      log_err "pg_restore failed; service remains stopped to protect data."
+      [[ -n "$err_msg" ]] && log_err "detail: ${err_msg}"
+      return 1
+    fi
+  fi
+  rm -f "$err_file"
+  log_ok "Database restore completed."
+
+  log_info "Starting ${ECHUB_SERVICE_NAME} service..."
+  service_start || die "Failed to start ${ECHUB_SERVICE_NAME} after restore."
+
+  log_info "Verifying /ready endpoint..."
+  wait_for_ready "$ECHUB_HEALTH_TIMEOUT" || die "Service did not become ready after restore."
+  log_ok "Restore verified: GET ${READY_LAST_URL} -> HTTP 200."
+}
+
+# -----------------------------------------------------------------------------
+# 10. Subcommand: update
+# -----------------------------------------------------------------------------
+cmd_update() {
+  local run_deploy=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --deploy) run_deploy=1; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: echub update [--deploy]
+Safely fast-forwards the current git branch (refuses detached HEAD or dirty tracked files).
+Pass --deploy to immediately run `echub deploy` after pulling.
+EOF
+        return 0
+        ;;
+      *) die "Unknown option for update: $1" ;;
+    esac
+  done
+
+  command -v git >/dev/null 2>&1 || die "git is not installed"
+  [[ -d "${ECHUB_REPO_DIR}/.git" || -f "${ECHUB_REPO_DIR}/.git" ]] \
+    || die "Not a git repository: ${ECHUB_REPO_DIR}"
+
+  local branch dirty before after remote
+  branch="$(git -C "$ECHUB_REPO_DIR" rev-parse --abbrev-ref HEAD)"
+  if [[ "$branch" == "HEAD" || -z "$branch" ]]; then
+    die "Repository is in a detached HEAD state; checkout a branch before running 'echub update'."
+  fi
+
+  dirty="$(git -C "$ECHUB_REPO_DIR" status --porcelain --untracked-files=no)"
+  if [[ -n "$dirty" ]]; then
+    log_err "Refusing to update: tracked files have uncommitted changes in ${ECHUB_REPO_DIR}:"
+    printf '%s\n' "$dirty" >&2
+    die "Commit or clean your changes first (echub never stashes or force-pulls)."
+  fi
+
+  before="$(git -C "$ECHUB_REPO_DIR" rev-parse HEAD)"
+
+  # Determine upstream remote (default: origin).
+  remote="$(git -C "$ECHUB_REPO_DIR" config --get "branch.${branch}.remote" 2>/dev/null || echo "origin")"
+  log_info "Fetching latest commits from '${remote}' for branch '${branch}'..."
+  run_in_repo git fetch "$remote"
+
+  log_info "Pulling '${branch}' with --ff-only..."
+  if git -C "$ECHUB_REPO_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+    run_in_repo git pull --ff-only
+  else
+    run_in_repo git pull --ff-only "$remote" "$branch"
+  fi
+
+  after="$(git -C "$ECHUB_REPO_DIR" rev-parse HEAD)"
+  if [[ "$before" == "$after" ]]; then
+    log_ok "Already up to date on '${branch}' at $(git -C "$ECHUB_REPO_DIR" rev-parse --short HEAD)."
+  else
+    log_ok "Updated '${branch}': ${before:0:7} -> ${after:0:7}"
+    git -C "$ECHUB_REPO_DIR" log --oneline "${before}..${after}"
+  fi
+
+  if (( run_deploy )); then
+    cmd_deploy
+  else
+    log_info "Next step: run 'echub deploy' to build, migrate, and restart ${ECHUB_SERVICE_NAME}."
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# 11. Subcommand: deploy (with atomic swap + automatic rollback)
+# -----------------------------------------------------------------------------
+cmd_deploy() {
+  local do_clean=0 skip_backup=0 skip_migrate=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --clean)        do_clean=1; shift ;;
+      --skip-backup)  skip_backup=1; shift ;;
+      --skip-migrate) skip_migrate=1; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: echub deploy [--clean] [--skip-backup] [--skip-migrate]
+Builds release binary, runs pre-deploy backup & migrations, atomically swaps binary,
+restarts service, verifies /ready, and automatically rolls back on failure.
+EOF
+        return 0
+        ;;
+      *) die "Unknown option for deploy: $1" ;;
+    esac
+  done
+
+  command -v flock >/dev/null 2>&1 || die "flock is required for deploy locking"
+  command -v curl >/dev/null 2>&1 || die "curl is required for /ready verification"
+
+  # 1. Acquire exclusive deploy lock so two deploys cannot race.
+  mkdir -p "$BIN_DIR"
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    die "Another deploy or rollback is already in progress (lock: ${LOCK_FILE})."
+  fi
+
+  # 2. Full preflight checks.
+  log_info "Phase 1/7: Running preflight checks..."
+  validate_env || die "Preflight failed: invalid ${ECHUB_ENV_FILE}."
+  check_port_available || die "Preflight failed: port ${APP_PORT} conflict."
+  if [[ -z "${ECHUB_TEST_BIN_SRC:-}" ]]; then
+    check_rust_toolchain || die "Preflight failed: Rust toolchain requirement not met."
+  fi
+  if [[ "$ECHUB_SKIP_DB_CHECK" != "1" ]]; then
+    check_postgres || die "Preflight failed: PostgreSQL check failed."
+  else
+    log_warn "PostgreSQL connectivity check skipped (ECHUB_SKIP_DB_CHECK=1)."
+  fi
+  log_ok "Preflight checks passed."
+
+  # 3. Pre-deploy physical DB backup.
+  LAST_BACKUP_PATH=""
+  if (( skip_backup )); then
+    log_warn "Phase 2/7: Skipping pre-deploy DB backup (--skip-backup)."
+  elif [[ "$ECHUB_SKIP_DB_CHECK" == "1" ]]; then
+    log_warn "Phase 2/7: Skipping pre-deploy DB backup (ECHUB_SKIP_DB_CHECK=1)."
+  elif command -v pg_dump >/dev/null 2>&1; then
+    log_info "Phase 2/7: Taking pre-deploy physical DB backup..."
+    cmd_backup --tag pre-deploy || die "Pre-deploy backup failed; aborting deploy."
+  else
+    log_warn "Phase 2/7: pg_dump not found; skipping pre-deploy DB backup."
+  fi
+
+  # 4. Clean stale staged artifacts (and optionally cargo clean).
+  log_info "Phase 3/7: Cleaning stale staging artifacts..."
+  rm -f "$STAGED_BIN" "${BIN_DIR}"/*.tmp*
+  if (( do_clean )); then
+    log_info "Running cargo clean (--clean)..."
+    run_in_repo cargo clean
+  fi
+
+  # 5. Build optimized release binary (or use ECHUB_TEST_BIN_SRC in test harness).
+  local built_bin="${ECHUB_REPO_DIR}/target/release/marketplace-middleware"
+  if [[ -n "${ECHUB_TEST_BIN_SRC:-}" ]]; then
+    [[ -x "$ECHUB_TEST_BIN_SRC" ]] || die "ECHUB_TEST_BIN_SRC is not executable: ${ECHUB_TEST_BIN_SRC}"
+    built_bin="$ECHUB_TEST_BIN_SRC"
+    log_info "Phase 4/7: Using test binary source: ${built_bin}"
+  else
+    log_info "Phase 4/7: Building release binary (cargo build --release --locked --package marketplace-middleware)..."
+    run_in_repo cargo build --release --locked --package marketplace-middleware
+    [[ -x "$built_bin" ]] || die "Expected release binary not found at ${built_bin}"
+  fi
+
+  # 6. Stage new binary.
+  install -m 0755 "$built_bin" "$STAGED_BIN"
+
+  # 7. Run migrations using the newly staged binary BEFORE swapping live binary.
+  if (( skip_migrate )); then
+    log_warn "Phase 5/7: Skipping database migrations (--skip-migrate)."
+  else
+    log_info "Phase 5/7: Running database migrations with newly staged binary..."
+    if ! (cd "$ECHUB_REPO_DIR" && "$STAGED_BIN" migrate); then
+      rm -f "$STAGED_BIN"
+      die "Database migrations failed; staged binary removed and currently running service left untouched."
+    fi
+    log_ok "Database migrations succeeded."
+  fi
+
+  # 8. Atomic swap with rollback preservation.
+  log_info "Phase 6/7: Atomically swapping binary (preserving rollback target)..."
+  local new_rev had_prev=0 old_rev=""
+  new_rev="$(git -C "$ECHUB_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+  new_rev="${new_rev} ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+
+  if [[ -x "$LIVE_BIN" ]]; then
+    cp -f "$LIVE_BIN" "${PREV_BIN}.tmp.$$"
+    chmod 0755 "${PREV_BIN}.tmp.$$"
+    mv -f "${PREV_BIN}.tmp.$$" "$PREV_BIN"
+    if [[ -r "$CURRENT_REV_FILE" ]]; then
+      old_rev="$(cat "$CURRENT_REV_FILE")"
+      printf '%s\n' "$old_rev" > "${PREV_REV_FILE}.tmp.$$"
+      mv -f "${PREV_REV_FILE}.tmp.$$" "$PREV_REV_FILE"
+    fi
+    had_prev=1
+  fi
+
+  # Clean any older stale files inside bin/ while preserving live, .prev, .new, and rev files.
+  local entry base
+  for entry in "${BIN_DIR}"/*; do
+    [[ -e "$entry" ]] || continue
+    base="$(basename "$entry")"
+    case "$base" in
+      marketplace-middleware|marketplace-middleware.prev|marketplace-middleware.new|current.rev|prev.rev)
+        ;;
+      *)
+        rm -f "$entry"
+        ;;
+    esac
+  done
+
+  mv -f "$STAGED_BIN" "$LIVE_BIN"
+  printf '%s\n' "$new_rev" > "${CURRENT_REV_FILE}.tmp.$$"
+  mv -f "${CURRENT_REV_FILE}.tmp.$$" "$CURRENT_REV_FILE"
+
+  # 9 & 10. Restart service, verify /ready, and AUTOMATICALLY ROLL BACK on failure.
+  log_info "Phase 7/7: Restarting ${ECHUB_SERVICE_NAME} and verifying /ready (timeout=${ECHUB_HEALTH_TIMEOUT}s)..."
+  local deploy_ok=0
+  if service_restart; then
+    if wait_for_ready "$ECHUB_HEALTH_TIMEOUT"; then
+      deploy_ok=1
+    fi
+  else
+    log_err "Failed to restart ${ECHUB_SERVICE_NAME} service."
+  fi
+
+  if (( deploy_ok )); then
+    log_ok "Deploy succeeded!"
+    printf '  Revision : %s\n' "$new_rev"
+    printf '  Address  : %s:%s\n' "$APP_HOST" "$APP_PORT"
+    printf '  Ready    : GET %s -> HTTP 200\n' "$READY_LAST_URL"
+    if [[ -n "$LAST_BACKUP_PATH" ]]; then
+      printf '  Backup   : %s\n' "$LAST_BACKUP_PATH"
+    fi
+    return 0
+  fi
+
+  # --- AUTOMATIC ROLLBACK ---
+  log_err "Deploy verification FAILED for revision ${new_rev}."
+  log_err "Recent service logs:"
+  show_recent_logs 30
+
+  if (( had_prev )) && [[ -x "$PREV_BIN" ]]; then
+    log_warn "Initiating AUTOMATIC ROLLBACK to previous binary (${old_rev:-unknown})..."
+    cp -f "$PREV_BIN" "${LIVE_BIN}.rollback.$$"
+    chmod 0755 "${LIVE_BIN}.rollback.$$"
+    mv -f "${LIVE_BIN}.rollback.$$" "$LIVE_BIN"
+    if [[ -r "$PREV_REV_FILE" ]]; then
+      cp -f "$PREV_REV_FILE" "${CURRENT_REV_FILE}.rollback.$$"
+      mv -f "${CURRENT_REV_FILE}.rollback.$$" "$CURRENT_REV_FILE"
+    fi
+
+    if service_restart && wait_for_ready "$ECHUB_HEALTH_TIMEOUT"; then
+      log_warn "AUTOMATIC ROLLBACK SUCCEEDED: restored previous binary (${old_rev:-unknown}); GET ${READY_LAST_URL} -> HTTP 200."
+    else
+      log_err "AUTOMATIC ROLLBACK FAILED: restored binary did not pass /ready! Manual intervention required."
+      show_recent_logs 30
+    fi
+  else
+    log_err "No previous binary available for automatic rollback."
+  fi
+
+  return 1
+}
+
+# -----------------------------------------------------------------------------
+# 12. Subcommand: rollback (manual)
+# -----------------------------------------------------------------------------
+cmd_rollback() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    cat <<'EOF'
+Usage: echub rollback
+Swaps the previous binary (.prev) back to live, restarts the service, and verifies /ready.
+EOF
+    return 0
+  fi
+
+  command -v flock >/dev/null 2>&1 || die "flock is required"
+  validate_env || die "Environment validation failed."
+
+  mkdir -p "$BIN_DIR"
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    die "Another deploy or rollback is already in progress (lock: ${LOCK_FILE})."
+  fi
+
+  [[ -x "$PREV_BIN" ]] || die "No rollback binary available at ${PREV_BIN}."
+
+  local target_rev="unknown" cur_rev="unknown"
+  [[ -r "$PREV_REV_FILE" ]] && target_rev="$(cat "$PREV_REV_FILE")"
+  [[ -r "$CURRENT_REV_FILE" ]] && cur_rev="$(cat "$CURRENT_REV_FILE")"
+
+  log_info "Rolling back from (${cur_rev}) to (${target_rev})..."
+
+  # Atomically swap live <-> .prev so operator can also swap back if needed.
+  local swap_tmp="${BIN_DIR}/marketplace-middleware.swap.$$"
+  if [[ -x "$LIVE_BIN" ]]; then
+    cp -f "$LIVE_BIN" "$swap_tmp"
+    chmod 0755 "$swap_tmp"
+  fi
+
+  cp -f "$PREV_BIN" "${LIVE_BIN}.tmp.$$"
+  chmod 0755 "${LIVE_BIN}.tmp.$$"
+  mv -f "${LIVE_BIN}.tmp.$$" "$LIVE_BIN"
+
+  if [[ -x "$swap_tmp" ]]; then
+    mv -f "$swap_tmp" "$PREV_BIN"
+  fi
+
+  # Swap revision metadata files.
+  printf '%s\n' "$target_rev" > "${CURRENT_REV_FILE}.tmp.$$"
+  mv -f "${CURRENT_REV_FILE}.tmp.$$" "$CURRENT_REV_FILE"
+  printf '%s\n' "$cur_rev" > "${PREV_REV_FILE}.tmp.$$"
+  mv -f "${PREV_REV_FILE}.tmp.$$" "$PREV_REV_FILE"
+
+  log_info "Restarting ${ECHUB_SERVICE_NAME}..."
+  service_restart || die "Failed to restart ${ECHUB_SERVICE_NAME} during rollback."
+
+  log_info "Verifying /ready endpoint..."
+  wait_for_ready "$ECHUB_HEALTH_TIMEOUT" || {
+    show_recent_logs 30
+    die "Rolled-back binary failed /ready check!"
+  }
+
+  log_ok "Rollback complete: now running (${target_rev}); GET ${READY_LAST_URL} -> HTTP 200."
+}
+
+# -----------------------------------------------------------------------------
+# 13. Subcommand: clean
+# -----------------------------------------------------------------------------
+cmd_clean() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    cat <<'EOF'
+Usage: echub clean
+Removes Cargo target/ build directory and stale .new/.tmp staging files.
+Preserves the live binary, .prev rollback binary, and all completed DB backups.
+EOF
+    return 0
+  fi
+
+  local removed=0
+
+  # Clean Cargo target/ directory.
+  if [[ -d "${ECHUB_REPO_DIR}/target" ]]; then
+    local target_size
+    target_size="$(du -sh "${ECHUB_REPO_DIR}/target" 2>/dev/null | awk '{print $1}')"
+    log_info "Removing ${ECHUB_REPO_DIR}/target (${target_size:-unknown})..."
+    rm -rf "${ECHUB_REPO_DIR}/target"
+    removed=1
+  fi
+
+  # Remove stale staged/temp files inside bin/ (preserving live, .prev, *.rev).
+  if [[ -d "$BIN_DIR" ]]; then
+    local f
+    for f in "${BIN_DIR}"/*.new "${BIN_DIR}"/*.tmp* "${BIN_DIR}"/*.rollback.* "${BIN_DIR}"/*.swap.*; do
+      if [[ -e "$f" ]]; then
+        rm -f "$f"
+        removed=1
+      fi
+    done
+  fi
+
+  # Remove any interrupted temp backup files (preserving completed backups & .sha256).
+  if [[ -d "$ECHUB_BACKUP_DIR" ]]; then
+    local bf
+    for bf in "${ECHUB_BACKUP_DIR}"/*.tmp*; do
+      if [[ -e "$bf" ]]; then
+        rm -f "$bf"
+        removed=1
+      fi
+    done
+  fi
+
+  if (( removed )); then
+    log_ok "Cleaned build and temporary artifacts (live binary, .prev rollback binary, and backups preserved)."
+  else
+    log_ok "Nothing to clean (already tidy)."
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# 14. Service Control Wrappers (status, logs, start, stop, restart)
+# -----------------------------------------------------------------------------
+cmd_status() {
+  printf '=== echub status ===\n'
+  printf 'Mode     : %s\n' "$ECHUB_MODE"
+  printf 'Service  : %s.service\n' "$ECHUB_SERVICE_NAME"
+  printf 'Repo     : %s\n' "$ECHUB_REPO_DIR"
+  printf 'Live bin : %s (%s)\n' "$LIVE_BIN" "$(cat "$CURRENT_REV_FILE" 2>/dev/null || echo 'not deployed')"
+  if [[ -x "$PREV_BIN" ]]; then
+    printf 'Prev bin : %s (%s)\n' "$PREV_BIN" "$(cat "$PREV_REV_FILE" 2>/dev/null || echo 'unknown')"
+  else
+    printf 'Prev bin : none\n'
+  fi
+
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    if service_is_active; then
+      log_ok "Process active (PID $(get_service_pid), no-systemd mode)."
+    else
+      log_warn "Process inactive (no-systemd mode)."
+    fi
+  else
+    systemctl_cmd status "${ECHUB_SERVICE_NAME}.service" --no-pager || true
+  fi
+
+  if [[ -n "${APP_PORT:-}" ]]; then
+    local host code
+    host="$(probe_host_for_app)"
+    code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "http://${host}:${APP_PORT}/ready" 2>/dev/null || echo "000")"
+    if [[ "$code" == "200" ]]; then
+      log_ok "GET http://${host}:${APP_PORT}/ready -> HTTP 200"
+    else
+      log_warn "GET http://${host}:${APP_PORT}/ready -> HTTP ${code}"
+    fi
+  fi
+}
+
+cmd_logs() {
+  local follow=0 lines=50
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--follow) follow=1; shift ;;
+      -n|--lines)
+        [[ $# -ge 2 ]] || die "-n requires a line count"
+        lines="$2"; shift 2 ;;
+      -n*) lines="${1#-n}"; shift ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: echub logs [-f|--follow] [-n <lines>]
+Show logs for the echub service via journalctl.
+EOF
+        return 0
+        ;;
+      *) die "Unknown option for logs: $1" ;;
+    esac
+  done
+
+  if [[ "$ECHUB_NO_SYSTEMD" == "1" ]]; then
+    [[ -r "$NO_SYSTEMD_LOG" ]] || die "Log file not found: ${NO_SYSTEMD_LOG}"
+    if (( follow )); then
+      exec tail -n "$lines" -f "$NO_SYSTEMD_LOG"
+    else
+      tail -n "$lines" "$NO_SYSTEMD_LOG"
+    fi
+    return 0
+  fi
+
+  if (( follow )); then
+    exec journalctl_cmd -u "${ECHUB_SERVICE_NAME}.service" -n "$lines" -f
+  else
+    journalctl_cmd -u "${ECHUB_SERVICE_NAME}.service" -n "$lines" --no-pager
+  fi
+}
+
+cmd_start() {
+  log_info "Starting ${ECHUB_SERVICE_NAME}..."
+  service_start
+  log_ok "${ECHUB_SERVICE_NAME} started."
+}
+
+cmd_stop() {
+  log_info "Stopping ${ECHUB_SERVICE_NAME}..."
+  service_stop
+  log_ok "${ECHUB_SERVICE_NAME} stopped."
+}
+
+cmd_restart() {
+  log_info "Restarting ${ECHUB_SERVICE_NAME}..."
+  service_restart
+  if [[ -n "${APP_PORT:-}" ]]; then
+    wait_for_ready "$ECHUB_HEALTH_TIMEOUT"
+    log_ok "${ECHUB_SERVICE_NAME} restarted and ready (GET ${READY_LAST_URL} -> HTTP 200)."
+  else
+    log_ok "${ECHUB_SERVICE_NAME} restarted."
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# 15. Pass-through to marketplace-middleware App CLI
+# -----------------------------------------------------------------------------
+cmd_passthrough() {
+  validate_env || die "Environment validation failed."
+  [[ -x "$LIVE_BIN" ]] || die "Installed binary not found at ${LIVE_BIN}. Run 'echub deploy' first."
+  cd "$ECHUB_REPO_DIR"
+  exec "$LIVE_BIN" "$@"
+}
+
+# -----------------------------------------------------------------------------
+# 16. Usage / Help
+# -----------------------------------------------------------------------------
+cmd_help() {
+  cat <<'EOF'
+echub — Ecom-Hub Marketplace Middleware CLI
+
+Operations & Deployment:
+  echub doctor [--skip-db-check]       Read-only preflight check (.env, port, Rust, DB, systemd)
+  echub update [--deploy]              Fast-forward current git branch (refuses dirty tree / detached HEAD)
+  echub deploy [--clean] [--skip-backup] [--skip-migrate]
+                                       Backup DB, build release, migrate, atomic swap, verify /ready,
+                                       and automatically roll back on failure
+  echub rollback                       Swap previous binary (.prev) back to live and verify /ready
+  echub clean                          Remove Cargo target/ & stale temp files (keeps live, .prev, backups)
+
+Database Backups & Migrations:
+  echub migrate [--check | --force]    Run schema migrations against PostgreSQL
+  echub backup [--tag <label>] [--format custom|sql]
+                                       Create atomic, SHA-256 verified physical DB backup & prune old ones
+  echub backups                        List available backups in ECHUB_BACKUP_DIR
+  echub restore <backup-file> [--yes]  Verify checksum, stop service, restore DB, restart & verify /ready
+
+Service Management:
+  echub status                         Show service state, revision, rollback binary & /ready check
+  echub logs [-f] [-n <lines>]         View service logs (journalctl)
+  echub start | stop | restart         Control the systemd service
+
+App CLI Pass-Through (loads .env and runs installed binary):
+  echub issue-secret <email> [name]
+  echub connect <amazon|flipkart|shopify> <email>
+  echub disconnect <amazon|flipkart|shopify> <email>
+  echub shopify-authorize <email> <shop>
+  echub fetch-orders <amazon|flipkart|shopify> <email> <from> <to>
+  echub fetch-order  <amazon|flipkart|shopify> <email> <order-id>
+
+Environment Overrides:
+  ECHUB_CONFIG          Path to deploy.env (default: /etc/echub/deploy.env or ~/.config/echub/deploy.env)
+  ECHUB_PREFIX          Custom installation prefix
+  ECHUB_SERVICE_NAME    systemd service name (default: echub)
+  ECHUB_BACKUP_DIR      Backup storage directory
+  ECHUB_BACKUP_KEEP     Number of newest backups to retain (default: 14)
+  ECHUB_HEALTH_TIMEOUT  Seconds to wait for /ready HTTP 200 (default: 25)
+  ECHUB_NO_SYSTEMD=1    Run without systemd (for testing / containers)
+EOF
+}
+
+# -----------------------------------------------------------------------------
+# 17. Main Dispatch
+# -----------------------------------------------------------------------------
+main() {
+  local subcmd="${1:-help}"
+  case "$subcmd" in
+    help|-h|--help)
+      cmd_help
+      return 0
+      ;;
+  esac
+
+  load_config
+  shift || true
+
+  case "$subcmd" in
+    doctor)   cmd_doctor "$@" ;;
+    migrate)  cmd_migrate "$@" ;;
+    backup)   cmd_backup "$@" ;;
+    backups)  cmd_backups "$@" ;;
+    restore)  cmd_restore "$@" ;;
+    update)   cmd_update "$@" ;;
+    deploy)   cmd_deploy "$@" ;;
+    rollback) cmd_rollback "$@" ;;
+    clean)    cmd_clean "$@" ;;
+    status)   cmd_status "$@" ;;
+    logs)     cmd_logs "$@" ;;
+    start)    cmd_start "$@" ;;
+    stop)     cmd_stop "$@" ;;
+    restart)  cmd_restart "$@" ;;
+    connect|disconnect|issue-secret|shopify-authorize|fetch-orders|fetch-order)
+      cmd_passthrough "$subcmd" "$@" ;;
+    *)
+      die "Unknown command '${subcmd}'. Run 'echub help' for usage." ;;
+  esac
+}
+
+main "$@"
