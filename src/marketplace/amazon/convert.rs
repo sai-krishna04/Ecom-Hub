@@ -9,7 +9,8 @@ use serde_json::Value;
 use super::NAME;
 use crate::marketplace::order::{
     Address, Attribute, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Shipment,
-    ShipmentItem, Status, amount, cents, distinct_locations, lower, money, sum, text, texts, utc,
+    ShipmentItem, Status, amount, cents, distinct_locations, is_cash_on_delivery, lower, money,
+    sum, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
@@ -87,10 +88,40 @@ pub fn to_common(order: &Value) -> CommonOrder {
         });
     }
 
+    // How the buyer pays (PAYMENT): "CashOnDelivery", "Standard" (prepaid)...
+    let payment_methods: Vec<String> = list(&order["payment"]["paymentExecutions"])
+        .filter_map(|execution| text(&execution["paymentMethod"]))
+        .fold(Vec::new(), |mut methods, method| {
+            if !methods.contains(&method) {
+                methods.push(method);
+            }
+            methods
+        });
+    let payment_method = (!payment_methods.is_empty()).then(|| {
+        if payment_methods.iter().any(|m| is_cash_on_delivery(m)) {
+            "cod".to_string()
+        } else {
+            "prepaid".to_string()
+        }
+    });
+    let status = returned_or(&order["packages"], status(marketplace_status.as_deref()));
+    // Why it was cancelled (CANCELLATION): the reason on the cancelled lines.
+    let cancel_reason = lines
+        .iter()
+        .find_map(|line| text(&line["cancellation"]["cancellationExecution"]["cancelReason"]));
+
     CommonOrder {
         marketplace: NAME,
         order_id: text(&order["orderId"]).unwrap_or_default(),
-        status: returned_or(&order["packages"], status(marketplace_status.as_deref())),
+        status,
+        payment_method,
+        payment_methods,
+        // Amazon gives no cancellation time; the order's last change is the
+        // cancellation when the whole order is cancelled.
+        cancelled_at: (status == Status::Cancelled)
+            .then(|| utc(&order["lastUpdatedTime"]))
+            .flatten(),
+        cancel_reason,
         fulfillment_status: marketplace_status.as_deref().map(str::to_lowercase),
         marketplace_status,
         ordered_at: utc(&order["createdTime"]),
@@ -168,9 +199,15 @@ fn returned_or(packages: &Value, status: Status) -> Status {
             .unwrap_or_default()
             .to_uppercase();
         let overall = text(&state["status"]).unwrap_or_default().to_uppercase();
-        detailed.contains("RETURN") || overall == "UNDELIVERABLE"
+        // Exact values only: a word such as NOT_RETURNED must not count.
+        matches!(
+            detailed.as_str(),
+            "RETURNING_TO_SELLER" | "RETURNED_TO_SELLER"
+        ) || overall == "UNDELIVERABLE"
     };
-    let shipped = matches!(status, Status::Fulfilled | Status::PartiallyFulfilled);
+    // Only a wholly shipped order: a partly shipped one still has items to
+    // ship, and calling it returned would hide them.
+    let shipped = status == Status::Fulfilled;
     if shipped && !packages.is_empty() && packages.iter().all(returned) {
         Status::Returned
     } else {
@@ -199,13 +236,19 @@ fn item(line: &Value) -> CommonOrderItem {
     let ordered = line["quantityOrdered"].as_i64().unwrap_or(0);
     let product = &line["product"];
     let unit = &product["price"]["unitPrice"]["amount"];
+    // A cancelled line has nothing left on the order, as with Flipkart and
+    // Shopify; `ordered_quantity` keeps what was ordered.
+    let cancellation = &line["cancellation"]["cancellationExecution"];
+    let cancelled = !cancellation.is_null();
     CommonOrderItem {
         item_id: text(&line["orderItemId"]),
         sku: text(&product["sellerSku"]),
         title: text(&product["title"]),
         listing_id: text(&product["asin"]),
         condition: text(&product["condition"]["conditionType"]),
-        quantity: ordered,
+        quantity: if cancelled { 0 } else { ordered },
+        status: cancelled.then(|| "cancelled".to_string()),
+        cancel_reason: text(&cancellation["cancelReason"]),
         ordered_quantity: ordered,
         fulfilled_quantity: line["fulfillment"]["quantityFulfilled"].as_i64(),
         unit_price: amount(unit),
@@ -338,7 +381,19 @@ mod tests {
             package("DELIVERED", "DELIVERED")
         ]);
         assert_eq!(returned_or(&mixed, Status::Fulfilled), Status::Fulfilled);
+        // Partly shipped: the returned parcel does not hide the unshipped items.
+        assert_eq!(
+            returned_or(&back, Status::PartiallyFulfilled),
+            Status::PartiallyFulfilled
+        );
+        // A status merely mentioning "return" is not a return.
+        let not_returned = json!([package("DELIVERED", "NOT_RETURNED")]);
+        assert_eq!(
+            returned_or(&not_returned, Status::Fulfilled),
+            Status::Fulfilled
+        );
         // Cancelled stays cancelled; no packages changes nothing.
+        // (See also payment_and_cancellation_are_read.)
         assert_eq!(returned_or(&back, Status::Cancelled), Status::Cancelled);
         assert_eq!(
             returned_or(&json!([]), Status::Fulfilled),
@@ -436,5 +491,40 @@ mod tests {
         let address = shipped.shipping_address.unwrap();
         assert_eq!(address.line1.as_deref(), Some("45 Oak Avenue"));
         assert_eq!(address.kind.as_deref(), Some("residential"));
+    }
+
+    #[test]
+    fn payment_and_cancellation_are_read() {
+        let order = json!({
+            "orderId": "171-1", "createdTime": "2026-12-01T10:00:00Z",
+            "lastUpdatedTime": "2026-12-01T12:00:00Z",
+            "fulfillment": { "fulfillmentStatus": "CANCELLED" },
+            "payment": { "paymentExecutions": [
+                { "paymentMethod": "CashOnDelivery", "paymentAmount": { "amount": "353.76" } }
+            ]},
+            "orderItems": [{
+                "orderItemId": "I1", "quantityOrdered": 2,
+                "cancellation": { "cancellationExecution": {
+                    "cancelReason": "Buyer requested cancellation", "cancelledBy": "AMAZON" } }
+            }]
+        });
+        let common = to_common(&order);
+        assert_eq!(common.status, Status::Cancelled);
+        assert_eq!(common.payment_method.as_deref(), Some("cod"));
+        assert_eq!(common.payment_methods, ["CashOnDelivery"]);
+        assert_eq!(
+            common.cancel_reason.as_deref(),
+            Some("Buyer requested cancellation")
+        );
+        assert_eq!(common.cancelled_at.as_deref(), Some("2026-12-01T12:00:00Z"));
+        let item = &common.items[0];
+        assert_eq!((item.quantity, item.ordered_quantity), (0, 2));
+        assert_eq!(item.status.as_deref(), Some("cancelled"));
+
+        let prepaid = json!({ "payment": { "paymentExecutions": [{ "paymentMethod": "Standard" }] },
+                              "fulfillment": { "fulfillmentStatus": "SHIPPED" } });
+        let common = to_common(&prepaid);
+        assert_eq!(common.payment_method.as_deref(), Some("prepaid"));
+        assert_eq!(common.cancelled_at, None);
     }
 }

@@ -1,4 +1,4 @@
-//! GET /api/orders/{order_id}?marketplace=amazon
+//! GET /api/orders/{order_id}?marketplace=amazon[&seller_id=A1..]
 
 use axum::{
     Extension, Json,
@@ -11,7 +11,7 @@ use crate::{
     api,
     auth::AuthUser,
     error::ApiError,
-    marketplace::{Marketplace, summary::View},
+    marketplace::{Marketplace, Tenant, summary::View},
     state::AppState,
 };
 
@@ -22,6 +22,7 @@ pub struct Params {
     marketplace: Option<String>,
     /// summary (default) or full.
     view: Option<String>,
+    seller_id: Option<String>,
 }
 
 pub async fn handler(
@@ -38,16 +39,22 @@ pub async fn handler(
         return Err(ApiError::BadRequest("order_id is required".to_string()));
     }
 
-    // 2. Fetch from the marketplace. Fails if the user has not connected it.
-    let lookup = marketplace
-        .order_by_id(&state, &user.user_id, order_id)
-        .await?;
+    // 2. Fetch from the marketplace. Fails if the organization has not
+    //    connected it (or that seller).
+    let tenant = Tenant {
+        org_id: user.org_id.clone(),
+        user_id: user.user_id.clone(),
+        seller: params.seller_id.filter(|s| !s.trim().is_empty()),
+    };
+    let lookup = marketplace.order_by_id(&state, &tenant, order_id).await?;
 
     // 3. Answer. `order` is null if the marketplace has no such order.
     Ok(Json(json!({
         "authorized": true,
         "user_id": user.user_id,
+        "org_id": user.org_id,
         "marketplace": marketplace.code(),
+        "seller_id": lookup.seller_id,
         "source": api::source(lookup.source),
         "order_id": order_id,
         "found": lookup.order.is_some(),

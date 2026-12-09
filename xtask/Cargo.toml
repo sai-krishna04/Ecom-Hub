@@ -6,3 +6,4 @@ publish = false
 
 # Standard library only, so the scripts build anywhere without downloads.
 [dependencies]
+ctrlc = { version = "3", features = ["termination"] }

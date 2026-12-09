@@ -1,0 +1,6 @@
+#!/bin/sh
+# One entry point for the project's scripts: ./ecom-hub <command>
+# (setup, dev, build, migrate, update, rebuild, clean, deploy, systemd).
+# See xtask/src/main.rs.
+cd "$(dirname "$0")" || exit 1
+exec cargo run --quiet --package xtask -- "$@"

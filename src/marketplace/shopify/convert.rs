@@ -7,7 +7,7 @@ use super::NAME;
 use crate::marketplace::order::{
     Address, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Refund, Shipment,
     ShipmentItem, ShippingLine, Status, TaxLine, Transaction, amount, attributes, cents,
-    distinct_locations, lower, money, text, texts, utc,
+    distinct_locations, is_cash_on_delivery, lower, money, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
@@ -22,6 +22,12 @@ pub fn to_common(order: &Value) -> CommonOrder {
             Some("RESTOCKED") => Status::Returned,
             _ => Status::Open,
         }
+    };
+    // Every item came back (Shopify's return flow), whatever the fulfillment says.
+    let status = if !cancelled && text(&order["returnStatus"]).as_deref() == Some("RETURNED") {
+        Status::Returned
+    } else {
+        status
     };
 
     // Each fulfillment is a shipment. Fulfillments that failed or were
@@ -90,11 +96,14 @@ pub fn to_common(order: &Value) -> CommonOrder {
         billing_address,
         ship_from,
         currency: text(&order["currencyCode"]),
-        subtotal: shop_amount(&order["subtotalPriceSet"]),
-        discount: shop_amount(&order["totalDiscountsSet"]),
-        shipping: shop_amount(&order["totalShippingPriceSet"]),
-        tax: shop_amount(&order["totalTaxSet"]),
-        total: shop_amount(&order["totalPriceSet"]),
+        // The current amounts: after order edits, removed items and returns,
+        // matching the items' current quantities. (The amounts at checkout
+        // are kept only when a store's answer has no current ones.)
+        subtotal: current(order, "currentSubtotalPriceSet", "subtotalPriceSet"),
+        discount: current(order, "currentTotalDiscountsSet", "totalDiscountsSet"),
+        shipping: current(order, "currentShippingPriceSet", "totalShippingPriceSet"),
+        tax: current(order, "currentTotalTaxSet", "totalTaxSet"),
+        total: current(order, "currentTotalPriceSet", "totalPriceSet"),
         refunded: shop_amount(&order["totalRefundedSet"]),
         taxes_included: order["taxesIncluded"].as_bool(),
         payment_methods,
@@ -155,10 +164,7 @@ fn payment_method(gateways: &[String]) -> Option<String> {
     if gateways.is_empty() {
         return None;
     }
-    let cod = gateways.iter().any(|gateway| {
-        let gateway = gateway.to_lowercase();
-        gateway.contains("cash on delivery") || gateway.contains("(cod)") || gateway == "cod"
-    });
+    let cod = gateways.iter().any(|gateway| is_cash_on_delivery(gateway));
     Some(if cod { "cod" } else { "prepaid" }.to_string())
 }
 
@@ -226,6 +232,10 @@ fn tax_line(line: &Value) -> TaxLine {
     }
 }
 
+fn current(order: &Value, now: &str, at_checkout: &str) -> Option<String> {
+    shop_amount(&order[now]).or_else(|| shop_amount(&order[at_checkout]))
+}
+
 fn item(line: &Value) -> CommonOrderItem {
     let quantity = line["currentQuantity"]
         .as_i64()
@@ -281,6 +291,7 @@ fn shipment(fulfillment: &Value) -> Shipment {
     let address = &location["address"];
     Shipment {
         shipment_id: text(&fulfillment["id"]),
+        invoice: None,
         name: text(&fulfillment["name"]),
         carrier: text(&tracking["company"]),
         service: None,
@@ -447,6 +458,13 @@ mod tests {
             Some("prepaid")
         );
         assert_eq!(payment_method(&["COD".to_string()]).as_deref(), Some("cod"));
+        // Indian checkout gateways that collect on delivery.
+        for gateway in ["Shiprocket COD", "GoKwik COD", "Pay on Delivery"] {
+            assert_eq!(
+                payment_method(&[gateway.to_string()]).as_deref(),
+                Some("cod")
+            );
+        }
     }
 
     #[test]

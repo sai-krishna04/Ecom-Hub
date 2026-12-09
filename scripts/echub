@@ -1644,7 +1644,7 @@ Operations & Deployment:
   echub clean                          Remove Cargo target/ & stale temp files (keeps live, .prev, backups)
 
 Database Backups & Migrations:
-  echub migrate [--check | --force]    Run schema migrations against PostgreSQL
+  echub migrate [--check]              Run schema migrations against PostgreSQL
   echub backup [--tag <label>] [--format custom|sql]
                                        Create atomic, SHA-256 verified physical DB backup & prune old ones
   echub backups                        List available backups in ECHUB_BACKUP_DIR

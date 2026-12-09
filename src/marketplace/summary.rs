@@ -65,6 +65,8 @@ pub fn summary(order: &Value) -> Value {
         "total_amount": order["total"],
         "total_tax": total_tax(order),
         "items": items(order),
+        // false: the order has more lines than were fetched (Shopify).
+        "items_complete": order["items_complete"].as_bool().unwrap_or(true),
         "transactions": transactions(order),
     })
 }
@@ -113,13 +115,41 @@ fn total_tax(order: &Value) -> Value {
     if !order["tax"].is_null() {
         return order["tax"].clone();
     }
-    let taxes: Vec<f64> = list(&order["items"])
-        .filter_map(|item| number(&item["tax"]))
+    // Added up in paise (whole numbers), never as floating point.
+    let taxes: Vec<i64> = list(&order["items"])
+        .filter_map(|item| paise(&item["tax"]))
         .collect();
     if taxes.is_empty() {
         Value::Null
     } else {
-        Value::String(format!("{:.2}", taxes.iter().sum::<f64>()))
+        taxes
+            .iter()
+            .try_fold(0i64, |sum, tax| sum.checked_add(*tax))
+            .map_or(Value::Null, |total| Value::String(rupees(total)))
+    }
+}
+
+/// "12.50" -> 1250. None for anything that is not a plain amount (NaN,
+/// "inf", text).
+fn paise(value: &Value) -> Option<i64> {
+    let amount = number(value)?;
+    (amount.is_finite() && amount.abs() < 1e15).then(|| (amount * 100.0).round() as i64)
+}
+
+fn rupees(paise: i64) -> String {
+    let sign = if paise < 0 { "-" } else { "" };
+    format!("{sign}{}.{:02}", paise.abs() / 100, paise.abs() % 100)
+}
+
+/// The item's unit price, else its line total divided by its quantity.
+fn unit_price(item: &Value) -> Value {
+    if !item["unit_price"].is_null() {
+        return item["unit_price"].clone();
+    }
+    let quantity = item["quantity"].as_i64().filter(|q| *q > 0);
+    match (paise(&item["line_total"]), quantity) {
+        (Some(total), Some(quantity)) => Value::String(rupees((total + quantity / 2) / quantity)),
+        _ => Value::Null,
     }
 }
 
@@ -135,7 +165,10 @@ fn items(order: &Value) -> Vec<Value> {
                 // No marketplace sends a unit of measure.
                 "uom": Value::Null,
                 "quantity": item["quantity"],
-                "unit_price": item["unit_price"],
+                // Flipkart sends only the line's total: the unit price is
+                // worked out from it when the marketplace gave none.
+                "unit_price": unit_price(item),
+                "line_total": item["line_total"],
                 "tax": item["tax"],
                 "image_url": item["image_url"],
             })
@@ -162,16 +195,45 @@ fn transactions(order: &Value) -> Vec<Value> {
         return own;
     }
 
+    // Without the marketplace's own transactions, the payment is described
+    // from the order, and only as far as the order shows it:
+    // - prepaid: paid when ordered (also when later cancelled: the money was
+    //   taken, and its refund is listed below);
+    // - cash on delivery: pending until delivered; no payment at all for an
+    //   order cancelled, or sent back without a refund (no cash collected);
+    // - payment method unknown: listed unless the order was cancelled.
     let mut rows = Vec::new();
-    let cancelled = order["status"] == "cancelled";
-    if !order["total"].is_null() && !cancelled {
-        let method = first(&[&order["payment_method"], &order["payment_methods"][0]]);
+    let method = first(&[&order["payment_method"], &order["payment_methods"][0]]);
+    let method_text = method.as_str().map(str::to_lowercase);
+    let cod = method_text
+        .as_deref()
+        .is_some_and(|m| m.contains("cash") || super::order::is_cash_on_delivery(m));
+    let state = order["status"].as_str().unwrap_or_default();
+    let refunded = list(&order["refunds"]).next().is_some();
+    let status = if !order["payment_status"].is_null() {
+        order["payment_status"].clone()
+    } else if cod {
+        Value::from(match state {
+            "fulfilled" | "returned" => "collected_on_delivery",
+            _ => "pending",
+        })
+    } else if method_text.is_some() {
+        Value::from("paid")
+    } else {
+        Value::Null
+    };
+    let never_paid = match (cod, method_text.is_some()) {
+        (true, _) => matches!(state, "cancelled" | "pending") || (state == "returned" && !refunded),
+        (false, true) => false,
+        (false, false) => state == "cancelled",
+    };
+    if !order["total"].is_null() && !never_paid {
         rows.push(json!({
             "transaction_id": Value::Null,
             "type": "payment",
             "amount": order["total"],
             "method": method,
-            "status": order["payment_status"],
+            "status": status,
             "date": order["ordered_at"],
         }));
     }
@@ -240,6 +302,7 @@ mod tests {
         assert_eq!(short["items"][0]["name"], "T-shirt");
         assert_eq!(short["items"][0]["uom"], Value::Null);
         assert_eq!(short["items"][1]["sku"], Value::Null);
+        assert_eq!(short["items_complete"], true);
         assert_eq!(short["transactions"][0]["type"], "sale");
         assert_eq!(short["transactions"][0]["method"], "razorpay");
         assert!(short.get("raw").is_none());
@@ -265,9 +328,35 @@ mod tests {
         assert_eq!(short["transactions"][1]["amount"], "569.00");
         assert_eq!(short["customer_name"], Value::Null);
 
-        // A cancelled order was never paid.
+        // A cancelled order of unknown payment: nothing is made up.
         let cancelled = json!({ "status": "cancelled", "total": "100.00" });
         assert_eq!(summary(&cancelled)["transactions"], json!([]));
         assert_eq!(summary(&cancelled)["address"], Value::Null);
+
+        // Cash on delivery not yet delivered: pending, not paid.
+        let cod = json!({ "status": "open", "total": "100.00", "payment_method": "cod" });
+        assert_eq!(summary(&cod)["transactions"][0]["status"], "pending");
+        // ...cancelled or returned without a refund: no payment at all.
+        for state in ["cancelled", "returned"] {
+            let gone = json!({ "status": state, "total": "100.00", "payment_method": "cod" });
+            assert_eq!(summary(&gone)["transactions"], json!([]));
+        }
+        // A prepaid order later cancelled was paid (and refunded).
+        let prepaid = json!({ "status": "cancelled", "total": "100.00", "payment_method": "prepaid",
+                              "refunds": [{ "refund_id": "r", "amount": "100.00" }] });
+        let rows = &summary(&prepaid)["transactions"];
+        assert_eq!(rows[0]["type"], "payment");
+        assert_eq!(rows[0]["status"], "paid");
+        assert_eq!(rows[1]["type"], "refund");
+
+        // Flipkart: a unit price from the line total; tax added in paise.
+        let flipkart = json!({ "status": "fulfilled", "items": [
+            { "quantity": 3, "line_total": "100.00", "tax": "0.10" },
+            { "quantity": 1, "line_total": "50.00", "tax": "0.20" }
+        ]});
+        let short = summary(&flipkart);
+        assert_eq!(short["items"][0]["unit_price"], "33.33");
+        assert_eq!(short["items"][0]["line_total"], "100.00");
+        assert_eq!(short["total_tax"], "0.30");
     }
 }

@@ -94,7 +94,7 @@ All paths can be overridden with `ECHUB_PREFIX`, `ECHUB_CONFIG`, `ECHUB_BACKUP_D
 
 ### Database Migrations & Backups
 
-- **`echub migrate [--check | --force]`**
+- **`echub migrate [--check]`**
   Runs schema migrations against PostgreSQL using the installed binary.
 - **`echub backup [--tag <label>] [--format custom|sql]`**
   Creates an atomic physical backup in `ECHUB_BACKUP_DIR` (`echub_<YYYYMMDD_HHMMSS>[_<tag>].dump` using `pg_dump --format=custom --compress=6 --no-owner --no-privileges`, or `.sql.gz` with `--format sql`), verifies non-zero size and `pg_restore --list`, writes a `.sha256` checksum file (`0600`), and prunes old backups beyond `ECHUB_BACKUP_KEEP` (default `14`).

@@ -1,0 +1,43 @@
+# systemd unit for the Ecom-Hub server (marketplace-middleware).
+#
+# Install (paths follow ECOM_HUB_DIR; print a matching copy with
+# `./ecom-hub systemd`):
+#   sudo useradd --system --home /opt/ecom-hub ecom-hub
+#   ./ecom-hub systemd | sudo tee /etc/systemd/system/ecom-hub.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ecom-hub
+#
+# The settings are read from /opt/ecom-hub/.env (APP_ENV=production,
+# APP_HOST, APP_PORT, DATABASE_URL, CREDENTIAL_KEY...); keep it mode 600.
+
+[Unit]
+Description=Ecom-Hub marketplace middleware
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=ecom-hub
+WorkingDirectory=/opt/ecom-hub
+ExecStart=/opt/ecom-hub/bin/ecom-hub
+Restart=on-failure
+RestartSec=2
+# SIGTERM starts a graceful drain: requests in progress (and a Shopify token
+# refresh) finish, the request log is flushed. 30 s covers the 25 s deadline.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Environment=RUST_LOG=info
+
+# Hardening: the server needs only the network and its own directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/ecom-hub
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -350,6 +350,10 @@ pub struct Shipment {
     pub items: Vec<ShipmentItem>,
     /// Where this shipment leaves from.
     pub ship_from: Option<Location>,
+    /// This shipment's own invoice, where each shipment is invoiced
+    /// separately (Flipkart). The order's `invoice` is the first of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invoice: Option<Invoice>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -471,6 +475,12 @@ pub fn utc(value: &Value) -> Option<String> {
     if let Ok(time) = DateTime::parse_from_rfc3339(&text) {
         return Some(format_utc(time.with_timezone(&Utc)));
     }
+    // An offset written without a colon, as some APIs send: +0530.
+    for format in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+        if let Ok(time) = DateTime::parse_from_str(&text, format) {
+            return Some(format_utc(time.with_timezone(&Utc)));
+        }
+    }
     for format in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
@@ -514,24 +524,27 @@ mod tests {
     #[test]
     fn times_become_utc() {
         assert_eq!(
-            utc(&json!("2026-11-20T06:15:00Z")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20T06:15:00Z")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
         assert_eq!(
-            utc(&json!("2026-11-20T11:45:00+05:30")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20T11:45:00+05:30")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
         // No offset: Indian time.
         assert_eq!(
-            utc(&json!("2026-11-20T11:45:00")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20T11:45:00")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
         assert_eq!(
-            utc(&json!("2026-11-20 11:45:00.000")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20 11:45:00.000")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
-        assert_eq!(utc(&json!("someday")).unwrap(), "someday");
-        assert_eq!(utc(&json!("")), None);
+        assert_eq!(
+            super::utc(&serde_json::json!("someday")).unwrap(),
+            "someday"
+        );
+        assert_eq!(super::utc(&serde_json::json!("")), None);
     }
 
     #[test]
@@ -561,5 +574,54 @@ mod tests {
             ]
         );
         assert_eq!(Location::default().known(), None);
+    }
+}
+
+/// Whether a payment method or gateway name means cash on delivery: "COD",
+/// "Cash on Delivery (COD)", "CashOnDelivery" (Amazon), "Shiprocket COD",
+/// "GoKwik COD", "Pay on Delivery"...
+pub fn is_cash_on_delivery(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let squashed: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "cod")
+        || squashed.contains("cashondelivery")
+        || squashed.contains("payondelivery")
+        || squashed.contains("cashondeliv")
+}
+
+#[cfg(test)]
+mod cod_tests {
+    use super::is_cash_on_delivery;
+
+    #[test]
+    fn cash_on_delivery_in_its_many_names() {
+        for cod in [
+            "COD",
+            "Cash on Delivery (COD)",
+            "CashOnDelivery",
+            "Shiprocket COD",
+            "GoKwik COD",
+            "Pay on Delivery",
+            "cash_on_delivery",
+        ] {
+            assert!(is_cash_on_delivery(cod), "{cod}");
+        }
+        for prepaid in ["Razorpay", "Standard", "PayU", "Cashfree", "codeless pay"] {
+            assert!(!is_cash_on_delivery(prepaid), "{prepaid}");
+        }
+    }
+
+    #[test]
+    fn offsets_without_a_colon_are_read() {
+        assert_eq!(
+            super::utc(&serde_json::json!("2026-11-20T10:00:00+0530")).as_deref(),
+            super::utc(&serde_json::json!("2026-11-20T10:00:00+05:30")).as_deref()
+        );
+        assert!(super::utc(&serde_json::json!("2026-11-20T10:00:00.250+0530")).is_some());
     }
 }
