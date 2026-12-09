@@ -475,6 +475,12 @@ pub fn utc(value: &Value) -> Option<String> {
     if let Ok(time) = DateTime::parse_from_rfc3339(&text) {
         return Some(format_utc(time.with_timezone(&Utc)));
     }
+    // An offset written without a colon, as some APIs send: +0530.
+    for format in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+        if let Ok(time) = DateTime::parse_from_str(&text, format) {
+            return Some(format_utc(time.with_timezone(&Utc)));
+        }
+    }
     for format in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
@@ -518,24 +524,27 @@ mod tests {
     #[test]
     fn times_become_utc() {
         assert_eq!(
-            utc(&json!("2026-11-20T06:15:00Z")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20T06:15:00Z")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
         assert_eq!(
-            utc(&json!("2026-11-20T11:45:00+05:30")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20T11:45:00+05:30")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
         // No offset: Indian time.
         assert_eq!(
-            utc(&json!("2026-11-20T11:45:00")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20T11:45:00")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
         assert_eq!(
-            utc(&json!("2026-11-20 11:45:00.000")).unwrap(),
+            super::utc(&serde_json::json!("2026-11-20 11:45:00.000")).unwrap(),
             "2026-11-20T06:15:00Z"
         );
-        assert_eq!(utc(&json!("someday")).unwrap(), "someday");
-        assert_eq!(utc(&json!("")), None);
+        assert_eq!(
+            super::utc(&serde_json::json!("someday")).unwrap(),
+            "someday"
+        );
+        assert_eq!(super::utc(&serde_json::json!("")), None);
     }
 
     #[test]
@@ -605,5 +614,14 @@ mod cod_tests {
         for prepaid in ["Razorpay", "Standard", "PayU", "Cashfree", "codeless pay"] {
             assert!(!is_cash_on_delivery(prepaid), "{prepaid}");
         }
+    }
+
+    #[test]
+    fn offsets_without_a_colon_are_read() {
+        assert_eq!(
+            super::utc(&serde_json::json!("2026-11-20T10:00:00+0530")).as_deref(),
+            super::utc(&serde_json::json!("2026-11-20T10:00:00+05:30")).as_deref()
+        );
+        assert!(super::utc(&serde_json::json!("2026-11-20T10:00:00.250+0530")).is_some());
     }
 }
