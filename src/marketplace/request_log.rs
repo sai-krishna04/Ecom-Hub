@@ -41,7 +41,8 @@ pub fn clean_up_every_hour(pool: PgPool, days: u32) {
                 "DELETE FROM marketplace_request_log
                   WHERE created_at < now() - make_interval(days => $1)",
             )
-            .bind(days as i32)
+            // At most 3650 (checked in config), so this always fits.
+            .bind(i32::try_from(days).unwrap_or(i32::MAX))
             .execute(&pool)
             .await;
             match deleted {
@@ -191,6 +192,39 @@ pub async fn record(
     }
 }
 
+/// What a buyer's personal data is replaced with in the log.
+const PERSONAL: &str = "[personal data removed]";
+
+/// Whether a JSON key holds a buyer's personal data: name, contact details,
+/// addresses, tax ID. The log is for finding faults, and Amazon's data
+/// protection policy (like the other marketplaces') does not allow keeping
+/// buyers' details in plain text for that, so they never enter it. Whole
+/// objects go (shippingAddress, buyer, recipient, customer...), so the names
+/// inside them do too; an order's own `name` (#1001) is kept.
+fn personal(name: &str) -> bool {
+    let squashed = name.to_ascii_lowercase().replace(['_', '-'], "");
+    [
+        "email",
+        "phone",
+        "mobile",
+        "contactnumber",
+        "firstname",
+        "lastname",
+        "fullname",
+        "buyername",
+        "displayname",
+        "address",
+        "buyer",
+        "recipient",
+        "customer",
+        "landmark",
+        "gstin",
+        "taxid",
+    ]
+    .iter()
+    .any(|part| squashed.contains(part))
+}
+
 /// Whether a header, query parameter, form field or JSON key holds a secret.
 /// `form` adds the names that are only secret in a query or form (an OAuth
 /// `code`), not in a JSON answer, where `code` is an error code.
@@ -296,6 +330,8 @@ fn mask_json(value: &mut Value) {
             for (key, inner) in map.iter_mut() {
                 if secret(key, false) && !inner.is_null() {
                     *inner = Value::String(REDACTED.to_string());
+                } else if personal(key) && !inner.is_null() {
+                    *inner = Value::String(PERSONAL.to_string());
                 } else {
                     mask_json(inner);
                 }
@@ -325,6 +361,31 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn buyers_personal_data_never_enters_the_log() {
+        let answer = serde_json::json!({
+            "orders": [{
+                "name": "#1001",
+                "email": "a@b.c",
+                "phone": "+91 98765 43210",
+                "shippingAddress": { "name": "Ravi", "address1": "1 Main St", "zip": "600001" },
+                "buyer": { "buyerName": "Ravi", "buyerEmail": "x@y.z" },
+                "customer": { "displayName": "Ravi" },
+                "lineItems": [{ "name": "T-Shirt", "sku": "TS-1" }],
+                "totalPriceSet": { "shopMoney": { "amount": "100.00" } }
+            }],
+            "shipments": [{ "deliveryAddress": { "firstName": "R" }, "buyerDetails": { "lastName": "K" } }]
+        });
+        let logged = mask_text(&answer.to_string());
+        for private in ["a@b.c", "98765", "Ravi", "1 Main St", "600001", "x@y.z", "\"R\"", "\"K\""] {
+            assert!(!logged.contains(private), "{private} reached the log: {logged}");
+        }
+        // What is needed to find faults stays.
+        for kept in ["#1001", "T-Shirt", "TS-1", "100.00"] {
+            assert!(logged.contains(kept), "{kept} was removed: {logged}");
+        }
+    }
 
     #[test]
     fn secrets_are_masked_everywhere() {
@@ -360,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn json_answers_keep_everything_but_tokens() {
+    fn json_answers_keep_everything_but_tokens_and_buyers_details() {
         let answer = json!({
             "access_token": "shpat_x", "refresh_token": "shprt_y", "expires_in": 3600,
             "accessToken": "camel", "nextToken": "page-2",
@@ -374,7 +435,9 @@ mod tests {
         assert_eq!(masked["expires_in"], 3600);
         assert_eq!(masked["nextToken"], "page-2");
         assert_eq!(masked["errors"][0]["extensions"]["code"], "THROTTLED");
-        assert_eq!(masked["orders"][0]["shippingAddress"]["city"], "Chennai");
+        // The buyer's address is personal data: removed as a whole.
+        assert_eq!(masked["orders"][0]["shippingAddress"], PERSONAL);
+        assert_eq!(masked["orders"][0]["name"], "#1001");
         // Not JSON: kept as it is.
         assert_eq!(mask_text("<html>busy</html>"), "<html>busy</html>");
     }

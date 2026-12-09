@@ -27,6 +27,8 @@ pub struct AppConfig {
     pub shopify_mock_url: Option<String>,
     /// Days to keep the raw marketplace request log; 0 turns it off.
     pub marketplace_log_days: u32,
+    /// Database connections the server may hold at once (DATABASE_MAX_CONNECTIONS).
+    pub database_max_connections: u32,
 }
 
 /// The Shopify app's own credentials and addresses, from the Shopify Dev
@@ -45,6 +47,30 @@ pub struct ShopifyApp {
 }
 
 impl AppConfig {
+    /// APP_ENV=production.
+    pub fn is_production(&self) -> bool {
+        self.environment.eq_ignore_ascii_case("production")
+    }
+
+    /// Settings that are fine while developing but must never reach real
+    /// sellers. Checked at startup; each problem is described.
+    pub fn production_problems(&self) -> Vec<&'static str> {
+        if !self.is_production() {
+            return Vec::new();
+        }
+        let mut problems = Vec::new();
+        if self.shopify_mock {
+            problems.push("SHOPIFY_MOCK is on (Shopify calls would go to the built-in mock)");
+        }
+        if self.amazon_sandbox {
+            problems.push("AMAZON_SANDBOX is on (Amazon would answer with test orders)");
+        }
+        if self.credential_key.iter().all(|byte| *byte == 0) {
+            problems.push("CREDENTIAL_KEY is all zeros; create one with: openssl rand -hex 32");
+        }
+        problems
+    }
+
     /// Build the config from environment variables, falling back to development defaults.
     pub fn from_env() -> Self {
         let server_port = env::var("APP_PORT")
@@ -83,8 +109,18 @@ impl AppConfig {
             marketplace_log_days: match optional("MARKETPLACE_LOG_DAYS") {
                 None => 30,
                 Some(days) => days
-                    .parse()
-                    .expect("MARKETPLACE_LOG_DAYS must be a whole number of days (0 = off)"),
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|days| *days <= 3650)
+                    .expect("MARKETPLACE_LOG_DAYS must be a whole number of days, 0 to 3650 (0 = off)"),
+            },
+            database_max_connections: match optional("DATABASE_MAX_CONNECTIONS") {
+                None => 20,
+                Some(count) => count
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|count| (1..=500).contains(count))
+                    .expect("DATABASE_MAX_CONNECTIONS must be a number from 1 to 500"),
             },
             shopify_mock_url: shopify_mock.then(|| format!("{local_url}/mock/shopify")),
         }

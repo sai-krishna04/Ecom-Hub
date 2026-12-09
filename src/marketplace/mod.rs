@@ -149,10 +149,10 @@ impl Marketplace {
             Self::Flipkart => {
                 let shipments = raw["shipments"].as_array().cloned().unwrap_or_default();
                 let mut orders = flipkart::convert::to_common(&shipments);
+                // Only the order asked for: never a different order that
+                // happened to share a shipment with it.
                 let wanted = orders.iter().position(|order| order.order_id == order_id);
-                wanted
-                    .or((!orders.is_empty()).then_some(0))
-                    .map(|index| json(orders.swap_remove(index)))
+                wanted.map(|index| json(orders.swap_remove(index)))
             }
             Self::Shopify => Some(json(shopify::convert::to_common(&raw))),
         });

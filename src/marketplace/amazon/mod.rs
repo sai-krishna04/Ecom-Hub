@@ -59,8 +59,13 @@ const INCLUDED_DATA: &str = INCLUDED_DATA_STEPS[0];
 
 /// What to ask for after Amazon answered `status` to a request that asked
 /// for `included_data`; `None` if this is not worth another try.
-fn after_refusal(status: StatusCode, included_data: &str) -> Option<&'static str> {
-    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+fn after_refusal(status: StatusCode, body: &Value, included_data: &str) -> Option<&'static str> {
+    // A 403 is a refused role; a 400 counts only when it is about the data
+    // asked for (a bad date or ID is a 400 too, and asking again with less
+    // data would only spend Amazon's tight rate limit).
+    let about_data = body.to_string().to_lowercase().contains("includeddata");
+    let refused = status == StatusCode::FORBIDDEN || (status == StatusCode::BAD_REQUEST && about_data);
+    if !refused {
         return None;
     }
     let step = INCLUDED_DATA_STEPS
@@ -98,8 +103,11 @@ pub async fn orders_by_date_range(
         source: source(state),
         complete: true,
     };
-    // A range that starts in the future has no orders; Amazon would reject it.
-    if !sandbox && day_start(from_date) > now {
+    // Amazon accepts times only up to two minutes ago, so "now" for a
+    // range is three minutes back. A range starting later (in the future,
+    // or the first minutes of today) has no orders yet.
+    let latest = now - Duration::minutes(3);
+    if !sandbox && day_start(from_date) > latest {
         return Ok(list);
     }
 
@@ -109,17 +117,19 @@ pub async fn orders_by_date_range(
         ("maxResultsPerPage", "100".to_string()),
         ("includedData", INCLUDED_DATA.to_string()),
     ];
-    // Amazon only accepts a createdBefore at least two minutes in the past.
-    // When the range ends later than that, leaving it out means "up to now".
-    if day_end(to_date) < now - Duration::minutes(3) {
-        query.push(("createdBefore", utc_text(day_end(to_date))));
-    }
+    // Always bounded, so orders placed after the range (e.g. just after
+    // midnight, when asking for yesterday) never slip in: the range's end,
+    // or three minutes ago if that is earlier.
+    let end = day_end(to_date).with_timezone(&Utc).min(latest);
+    query.push(("createdBefore", utc_text(end.fixed_offset())));
     // The sandbox ignores real dates; it only answers its fixed test request.
     if sandbox {
         query = sandbox::search_query(&account.region);
     }
 
-    let token = access_token(state, &account).await?;
+    let mut account = account;
+    let mut token = access_token(state, &account).await?;
+    let mut renewed = false;
     let url = format!(
         "{}/orders/2026-01-01/orders",
         api_host(state, &account.region)
@@ -138,6 +148,12 @@ pub async fn orders_by_date_range(
         }
 
         let (status, body) = send(NAME, request).await?;
+        // A stored token Amazon no longer accepts: get a new one, once,
+        // before reading the refusal as anything else.
+        if let Some(fresh) = renew_if_refused(state, &mut account, status, &mut renewed).await? {
+            token = fresh;
+            continue;
+        }
         let included = query
             .iter()
             .find(|(name, _)| *name == "includedData")
@@ -146,7 +162,7 @@ pub async fn orders_by_date_range(
         // Only the first page can be refused for this; the sandbox is fixed.
         if !sandbox
             && next_token.is_none()
-            && let Some(next) = after_refusal(status, &included)
+            && let Some(next) = after_refusal(status, &body, &included)
         {
             for (name, value) in query.iter_mut() {
                 if *name == "includedData" {
@@ -190,7 +206,8 @@ pub async fn order_by_id(
         INCLUDED_DATA
     };
 
-    let token = access_token(state, &account).await?;
+    let mut account = account;
+    let mut token = access_token(state, &account).await?;
     let mut url = reqwest::Url::parse(&api_host(state, &account.region))
         .map_err(|_| upstream(NAME, "the API address is not a valid URL"))?;
     // `push` escapes the order ID, so it cannot change the path.
@@ -198,22 +215,27 @@ pub async fn order_by_id(
         .map_err(|_| upstream(NAME, "the API address is not a valid URL"))?
         .extend(["orders", "2026-01-01", "orders", order_id]);
 
-    let get = |included_data: &str| {
+    let get = |included_data: &str, token: &str| {
         state
             .http_client
             .get(url.clone())
-            .header("x-amz-access-token", &token)
+            .header("x-amz-access-token", token)
             .header("user-agent", USER_AGENT)
             .query(&[("includedData", included_data)])
     };
 
     let mut asked = included_data;
-    let (mut status, mut body) = send(NAME, get(asked)).await?;
+    let (mut status, mut body) = send(NAME, get(asked, &token)).await?;
+    let mut renewed = false;
+    if let Some(fresh) = renew_if_refused(state, &mut account, status, &mut renewed).await? {
+        token = fresh;
+        (status, body) = send(NAME, get(asked, &token)).await?;
+    }
     while !state.config.amazon_sandbox
-        && let Some(next) = after_refusal(status, asked)
+        && let Some(next) = after_refusal(status, &body, asked)
     {
         asked = next;
-        (status, body) = send(NAME, get(asked)).await?;
+        (status, body) = send(NAME, get(asked, &token)).await?;
     }
     match status {
         StatusCode::OK => Ok(OrderLookup {
@@ -329,6 +351,33 @@ async fn access_token(state: &AppState, account: &Account) -> Result<String, Api
     Ok(token.to_string())
 }
 
+/// After a 401 or 403 on a stored (cached) token: forget that token and get
+/// a new one, once per fetch. Amazon can revoke a token before its expiry;
+/// without this every request would fail until the cached one ran out.
+/// Returns the new token, or None if there is nothing to renew.
+async fn renew_if_refused(
+    state: &AppState,
+    account: &mut Account,
+    status: StatusCode,
+    renewed: &mut bool,
+) -> Result<Option<String>, ApiError> {
+    let refused = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+    if !refused || *renewed || account.access_token.is_none() || state.config.amazon_sandbox {
+        return Ok(None);
+    }
+    *renewed = true;
+    tracing::warn!("{NAME}: the stored access token was refused; getting a new one");
+    sqlx::query(
+        "UPDATE amazon_cred SET access_token_enc = NULL, access_token_expires_at = NULL
+          WHERE id = $1",
+    )
+    .bind(&account.id)
+    .execute(&state.db_pool)
+    .await?;
+    account.access_token = None;
+    access_token(state, account).await.map(Some)
+}
+
 /// Real API or Amazon's sandbox, as chosen by `AMAZON_SANDBOX`.
 fn source(state: &AppState) -> Source {
     if state.config.amazon_sandbox {
@@ -376,19 +425,20 @@ mod tests {
     #[test]
     fn a_refusal_asks_for_less_step_by_step() {
         let [all, recipient, none] = INCLUDED_DATA_STEPS;
-        assert_eq!(after_refusal(StatusCode::FORBIDDEN, all), Some(recipient));
-        assert_eq!(
-            after_refusal(StatusCode::BAD_REQUEST, recipient),
-            Some(none)
-        );
+        let about_data = serde_json::json!({"errors": [{"message": "Invalid includedData value"}]});
+        let other = serde_json::json!({"errors": [{"message": "createdAfter is invalid"}]});
+        assert_eq!(after_refusal(StatusCode::FORBIDDEN, &other, all), Some(recipient));
+        assert_eq!(after_refusal(StatusCode::BAD_REQUEST, &about_data, recipient), Some(none));
+        // A 400 about something else (a date, an ID) is reported, not retried.
+        assert_eq!(after_refusal(StatusCode::BAD_REQUEST, &other, all), None);
         // Nothing personal left to give up: the error is reported.
-        assert_eq!(after_refusal(StatusCode::FORBIDDEN, none), None);
+        assert_eq!(after_refusal(StatusCode::FORBIDDEN, &other, none), None);
         // Other failures are not about personal data.
-        assert_eq!(after_refusal(StatusCode::UNAUTHORIZED, all), None);
-        assert_eq!(after_refusal(StatusCode::TOO_MANY_REQUESTS, all), None);
+        assert_eq!(after_refusal(StatusCode::UNAUTHORIZED, &other, all), None);
+        assert_eq!(after_refusal(StatusCode::TOO_MANY_REQUESTS, &other, all), None);
         // A sandbox value (not one of the steps) is never changed.
         assert_eq!(
-            after_refusal(StatusCode::BAD_REQUEST, "RECIPIENT,PROCEEDS,FULFILLMENT"),
+            after_refusal(StatusCode::BAD_REQUEST, &about_data, "RECIPIENT,PROCEEDS,FULFILLMENT"),
             None
         );
     }

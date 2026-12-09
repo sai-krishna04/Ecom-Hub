@@ -481,7 +481,23 @@ fn refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 /// A valid access token for an OAuth store whose stored one has run out.
+///
+/// The refresh runs as its own task. Shopify retires the old refresh token
+/// the moment it issues a new one, so the new pair must reach the database
+/// even if the request that asked for it is dropped meanwhile (the browser
+/// disconnected, a timeout): a task is not cancelled with its caller.
 pub async fn refresh(state: &AppState, account_id: &str) -> Result<String, ApiError> {
+    let task_state = state.clone();
+    let id = account_id.to_string();
+    tokio::spawn(async move { refresh_now(&task_state, &id).await })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::error!("{NAME}: the token refresh stopped unexpectedly: {err}");
+            Err(upstream(NAME, "could not renew the access token; try again"))
+        })
+}
+
+async fn refresh_now(state: &AppState, account_id: &str) -> Result<String, ApiError> {
     let app = app(&state.config)?;
     let key = &state.config.credential_key;
 
@@ -708,7 +724,8 @@ fn verify_hmac(client_secret: &str, params: &BTreeMap<String, String>) -> Result
         .get("timestamp")
         .and_then(|timestamp| timestamp.parse::<i64>().ok())
         .is_some_and(|signed| {
-            (chrono::Utc::now().timestamp() - signed).abs() <= MAX_SIGNATURE_AGE_SECONDS
+            // abs_diff cannot overflow, whatever number was sent.
+            chrono::Utc::now().timestamp().abs_diff(signed) <= MAX_SIGNATURE_AGE_SECONDS as u64
         });
     // `verify_slice` compares in constant time.
     match presented {
@@ -843,6 +860,18 @@ mod tests {
 
     fn now() -> String {
         chrono::Utc::now().timestamp().to_string()
+    }
+
+    #[test]
+    fn an_extreme_timestamp_is_refused_not_a_crash() {
+        for extreme in [i64::MIN.to_string(), i64::MAX.to_string()] {
+            let mut query = BTreeMap::new();
+            query.insert("shop".to_string(), "my-store.myshopify.com".to_string());
+            query.insert("timestamp".to_string(), extreme);
+            let hmac = hex::encode(mac("secret", &query).finalize().into_bytes());
+            query.insert("hmac".to_string(), hmac);
+            assert!(verify_hmac("secret", &query).is_err());
+        }
     }
 
     #[test]

@@ -25,3 +25,12 @@ tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 url = "2.5.9"
+
+# The build that is deployed: optimised, one codegen unit and thin LTO for a
+# smaller, faster binary; debug symbols stripped. A panic still unwinds, so
+# one failing request does not stop the server.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

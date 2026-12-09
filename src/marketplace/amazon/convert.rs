@@ -168,9 +168,13 @@ fn returned_or(packages: &Value, status: Status) -> Status {
             .unwrap_or_default()
             .to_uppercase();
         let overall = text(&state["status"]).unwrap_or_default().to_uppercase();
-        detailed.contains("RETURN") || overall == "UNDELIVERABLE"
+        // Exact values only: a word such as NOT_RETURNED must not count.
+        matches!(detailed.as_str(), "RETURNING_TO_SELLER" | "RETURNED_TO_SELLER")
+            || overall == "UNDELIVERABLE"
     };
-    let shipped = matches!(status, Status::Fulfilled | Status::PartiallyFulfilled);
+    // Only a wholly shipped order: a partly shipped one still has items to
+    // ship, and calling it returned would hide them.
+    let shipped = status == Status::Fulfilled;
     if shipped && !packages.is_empty() && packages.iter().all(returned) {
         Status::Returned
     } else {
@@ -338,6 +342,14 @@ mod tests {
             package("DELIVERED", "DELIVERED")
         ]);
         assert_eq!(returned_or(&mixed, Status::Fulfilled), Status::Fulfilled);
+        // Partly shipped: the returned parcel does not hide the unshipped items.
+        assert_eq!(
+            returned_or(&back, Status::PartiallyFulfilled),
+            Status::PartiallyFulfilled
+        );
+        // A status merely mentioning "return" is not a return.
+        let not_returned = json!([package("DELIVERED", "NOT_RETURNED")]);
+        assert_eq!(returned_or(&not_returned, Status::Fulfilled), Status::Fulfilled);
         // Cancelled stays cancelled; no packages changes nothing.
         assert_eq!(returned_or(&back, Status::Cancelled), Status::Cancelled);
         assert_eq!(

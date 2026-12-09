@@ -23,6 +23,12 @@ pub fn to_common(order: &Value) -> CommonOrder {
             _ => Status::Open,
         }
     };
+    // Every item came back (Shopify's return flow), whatever the fulfillment says.
+    let status = if !cancelled && text(&order["returnStatus"]).as_deref() == Some("RETURNED") {
+        Status::Returned
+    } else {
+        status
+    };
 
     // Each fulfillment is a shipment. Fulfillments that failed or were
     // cancelled never left, so they are not counted.
@@ -90,11 +96,14 @@ pub fn to_common(order: &Value) -> CommonOrder {
         billing_address,
         ship_from,
         currency: text(&order["currencyCode"]),
-        subtotal: shop_amount(&order["subtotalPriceSet"]),
-        discount: shop_amount(&order["totalDiscountsSet"]),
-        shipping: shop_amount(&order["totalShippingPriceSet"]),
-        tax: shop_amount(&order["totalTaxSet"]),
-        total: shop_amount(&order["totalPriceSet"]),
+        // The current amounts: after order edits, removed items and returns,
+        // matching the items' current quantities. (The amounts at checkout
+        // are kept only when a store's answer has no current ones.)
+        subtotal: current(order, "currentSubtotalPriceSet", "subtotalPriceSet"),
+        discount: current(order, "currentTotalDiscountsSet", "totalDiscountsSet"),
+        shipping: current(order, "currentShippingPriceSet", "totalShippingPriceSet"),
+        tax: current(order, "currentTotalTaxSet", "totalTaxSet"),
+        total: current(order, "currentTotalPriceSet", "totalPriceSet"),
         refunded: shop_amount(&order["totalRefundedSet"]),
         taxes_included: order["taxesIncluded"].as_bool(),
         payment_methods,
@@ -224,6 +233,10 @@ fn tax_line(line: &Value) -> TaxLine {
             .map(|rate| (rate * 10_000.0).round() / 100.0),
         amount: shop_amount(&line["priceSet"]),
     }
+}
+
+fn current(order: &Value, now: &str, at_checkout: &str) -> Option<String> {
+    shop_amount(&order[now]).or_else(|| shop_amount(&order[at_checkout]))
 }
 
 fn item(line: &Value) -> CommonOrderItem {

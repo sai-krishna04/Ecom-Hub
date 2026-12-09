@@ -329,7 +329,11 @@ pub const TABLES: &[Table] = &[
                 )",
             ),
         ],
-        indexes: &[],
+        // The OAuth callback finds a store by its domain alone.
+        indexes: &[Index::new(
+            "shopify_cred_shop_domain_idx",
+            "CREATE INDEX shopify_cred_shop_domain_idx ON shopify_cred (shop_domain)",
+        )],
         updated_at_trigger: true,
     },
     // Shopify authorizations in progress: created when a user asks to connect

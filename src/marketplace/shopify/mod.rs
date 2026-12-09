@@ -146,10 +146,20 @@ impl OrdersQuery {
 /// Shopify refuses any single query that could cost more than 1000 points,
 /// estimated from the page sizes asked for. On a real store this query is
 /// estimated at 46 points (with fulfillments), so there is ample room.
+/// Whether a scope is granted. A `write_` scope includes its `read_` one
+/// (Shopify lists only write_orders when both were asked for).
+fn granted(scopes: Option<&str>, wanted: &str) -> bool {
+    let write = wanted.strip_prefix("read_").map(|rest| format!("write_{rest}"));
+    scopes.is_some_and(|scopes| {
+        scopes
+            .split(',')
+            .map(str::trim)
+            .any(|scope| scope == wanted || Some(scope) == write.as_deref())
+    })
+}
+
 fn orders_query(scopes: Option<&str>, protected: Protected) -> String {
-    let granted = |wanted: &str| {
-        scopes.is_some_and(|scopes| scopes.split(',').any(|scope| scope.trim() == wanted))
-    };
+    let granted = |wanted: &str| granted(scopes, wanted);
     const ADDRESS: &str = "{ name firstName lastName company address1 address2 city \
                            province provinceCode zip country countryCodeV2 phone }";
     let mut extra = String::new();
@@ -235,6 +245,11 @@ query Orders($search: String!, $after: String) {
       totalPriceSet MONEY
       totalRefundedSet MONEY
       currentTotalPriceSet MONEY
+      currentSubtotalPriceSet MONEY
+      currentTotalDiscountsSet MONEY
+      currentTotalTaxSet MONEY
+      currentShippingPriceSet MONEY
+      returnStatus
       taxLines { title rate priceSet MONEY }
       shippingLines(first: 5) {
         nodes { title code source carrierIdentifier originalPriceSet MONEY discountedPriceSet MONEY }
@@ -310,12 +325,21 @@ pub async fn orders_by_date_range(
     if check_history_limit(&account, from_date).is_err()
         && !matches!(account.auth, Auth::PermanentToken(_))
     {
+        // Ask Shopify which scopes the app has now. This reads them with the
+        // current token: no token is renewed (a renewal would replace the
+        // refresh token on every such request).
         tracing::info!("{NAME}: checking for newly granted scopes before refusing the range");
-        clear_token(state, &account).await;
-        access_token(state, &account, true).await?;
-        account = load_account(state, user_id)
-            .await?
-            .ok_or_else(not_connected)?;
+        let token = access_token(state, &account, false).await?;
+        let base = api_base(&state.config, &account.shop_domain);
+        if let Some(scopes) = current_scopes(&state.http_client, &base, &token).await {
+            sqlx::query("UPDATE shopify_cred SET scopes = $2 WHERE id = $1 AND user_id = $3")
+                .bind(&account.id)
+                .bind(&scopes)
+                .bind(user_id)
+                .execute(&state.db_pool)
+                .await?;
+            account.scopes = Some(scopes);
+        }
         check_history_limit(&account, from_date)?;
     }
 
@@ -458,6 +482,29 @@ async fn fetch_all(
     Ok((found, false))
 }
 
+/// The scopes the app holds on the store now, comma-separated, or None if
+/// Shopify did not say.
+async fn current_scopes(http: &reqwest::Client, base: &str, token: &str) -> Option<String> {
+    let url = format!("{base}/admin/api/{API_VERSION}/graphql.json");
+    let request = http
+        .post(&url)
+        .header("X-Shopify-Access-Token", token)
+        .json(&json!({ "query": "{ currentAppInstallation { accessScopes { handle } } }" }));
+    let (status, body) = send(NAME, request).await.ok()?;
+    if status != StatusCode::OK {
+        return None;
+    }
+    let handles: Vec<&str> = body["data"]["currentAppInstallation"]["accessScopes"]
+        .as_array()?
+        .iter()
+        .filter_map(|scope| scope["handle"].as_str())
+        .collect();
+    (!handles.is_empty()).then(|| handles.join(","))
+}
+
+/// Pages of search results looked through for one order number.
+const LOOKUP_PAGES: usize = 10;
+
 /// The order with this order number, if the shop has one.
 async fn fetch_one(
     http: &reqwest::Client,
@@ -469,19 +516,32 @@ async fn fetch_one(
     // Quoted, so names with spaces, dots or slashes are one search term.
     let quoted = number.replace('\\', "\\\\").replace('"', "\\\"");
     let search = format!("name:\"{quoted}\"");
-    let data = graphql(http, base, token, query, &search, None).await?;
-
-    // The search can also match similar names, so pick the exact one.
+    // The search can also match similar names (1001 finds 10010, 10011...),
+    // so pick the exact one, looking further than the first page.
     let name = format!("#{number}");
-    Ok(data["orders"]["nodes"].as_array().and_then(|nodes| {
-        nodes
-            .iter()
-            .find(|order| {
-                let found = order["name"].as_str().unwrap_or_default();
-                found.eq_ignore_ascii_case(&name) || found.eq_ignore_ascii_case(number)
-            })
-            .cloned()
-    }))
+    let mut after: Option<String> = None;
+    for _ in 0..LOOKUP_PAGES {
+        let data = graphql(http, base, token, query, &search, after.as_deref()).await?;
+        let orders = &data["orders"];
+        let exact = orders["nodes"].as_array().and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|order| {
+                    let found = order["name"].as_str().unwrap_or_default();
+                    found.eq_ignore_ascii_case(&name) || found.eq_ignore_ascii_case(number)
+                })
+                .cloned()
+        });
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        let more = orders["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+        match orders["pageInfo"]["endCursor"].as_str() {
+            Some(cursor) if more => after = Some(cursor.to_string()),
+            _ => break,
+        }
+    }
+    Ok(None)
 }
 
 /// Run the orders query and return its `data`.

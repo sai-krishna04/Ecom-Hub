@@ -67,8 +67,12 @@ pub const ONCE: Retry = Retry {
 ///   network a lost connection then costs 5 seconds, not 15.
 /// - Idle connections are closed after 30 seconds and kept alive meanwhile,
 ///   so a request never goes out on a connection a router dropped silently.
+/// - Redirects are never followed: reqwest would carry headers such as
+///   `x-amz-access-token` or `X-Shopify-Access-Token` to the new address.
+///   No marketplace API we call redirects.
 pub fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(30))
@@ -129,7 +133,12 @@ pub async fn send_with(
         }
         let more = can_repeat && attempt < retry.attempts;
         let wait = backoff(retry, attempt);
-        let fits = |wait: Duration| start.elapsed() + wait < retry.budget;
+        let fits = |wait: Duration| {
+            start
+                .elapsed()
+                .checked_add(wait)
+                .is_some_and(|total| total < retry.budget)
+        };
         let sent_at = Instant::now();
 
         match client.execute(this).await {
@@ -171,7 +180,7 @@ pub async fn send_with(
                 // The marketplace may say how long to wait.
                 let asked = retry_after(&response);
                 let headers = response.headers().clone();
-                let text = match response.text().await {
+                let text = match read_limited(response).await {
                     Ok(text) => text,
                     Err(err) => {
                         let err = err.without_url();
@@ -222,6 +231,24 @@ pub async fn send_with(
     }
 }
 
+/// The most of an answer that is read. Real order pages are far smaller; a
+/// bigger answer is refused instead of filling the server's memory.
+const MAX_BODY: usize = 32 * 1024 * 1024;
+
+/// The answer as text, read piece by piece and refused past `MAX_BODY`.
+async fn read_limited(mut response: Response) -> Result<String, reqwest::Error> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_BODY {
+            tracing::error!("the answer is larger than {MAX_BODY} bytes; cut off");
+            body.extend_from_slice(&chunk[..MAX_BODY - body.len()]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 fn worth_retrying(status: StatusCode) -> bool {
     matches!(
         status,
@@ -235,15 +262,25 @@ fn worth_retrying(status: StatusCode) -> bool {
 
 /// 1 s, 2 s, 4 s, ... (with `first_delay` 1 s).
 fn backoff(retry: Retry, attempt: u32) -> Duration {
-    retry.first_delay * 2u32.saturating_pow(attempt.saturating_sub(1))
+    retry
+        .first_delay
+        .checked_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
+        .unwrap_or(Duration::MAX)
 }
+
+/// The longest `Retry-After` taken as asked; anything longer counts as this
+/// (and is far past any retry budget, so the call gives up with a message).
+const MAX_RETRY_AFTER: f64 = 24.0 * 3600.0;
 
 /// `Retry-After` in seconds, if the marketplace sent one. (The HTTP-date
 /// form is rare from APIs and is ignored.)
 fn retry_after(response: &Response) -> Option<Duration> {
     let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
     let seconds: f64 = value.trim().parse().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+    // A huge or odd value must not crash the server (Duration::from_secs_f64
+    // panics past its range), so it is capped first.
+    (seconds.is_finite() && seconds >= 0.0)
+        .then(|| Duration::from_secs_f64(seconds.min(MAX_RETRY_AFTER)))
 }
 
 fn gave_up(status: StatusCode, asked: Option<Duration>) -> String {
@@ -371,6 +408,12 @@ mod tests {
         let err = send_with("test", request, FAST).await.unwrap_err();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(format!("{err:?}").contains("try again in about 120 seconds"));
+
+        // An absurd Retry-After is not a crash.
+        let (url, _) = flaky(StatusCode::TOO_MANY_REQUESTS, 10, &[("retry-after", "1e300")]).await;
+        let request = reqwest::Client::new().get(&url);
+        let err = send_with("test", request, FAST).await.unwrap_err();
+        assert!(format!("{err:?}").contains("too many requests"));
     }
 
     #[tokio::test]

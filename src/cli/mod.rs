@@ -207,8 +207,8 @@ async fn connect_amazon(
         Some("A21TJRUUN4KGV"),
     )?;
     let client_id = ask("LWA client ID", None)?;
-    let client_secret = ask("LWA client secret", None)?;
-    let refresh_token = ask("Refresh token", None)?;
+    let client_secret = ask_secret("LWA client secret")?;
+    let refresh_token = ask_secret("Refresh token")?;
 
     let marketplace_ids: Vec<String> = marketplace_ids
         .split(',')
@@ -253,7 +253,7 @@ async fn connect_flipkart(
     user_id: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let app_id = ask("Application ID", None)?;
-    let app_secret = ask("Application secret", None)?;
+    let app_secret = ask_secret("Application secret")?;
     // The seller ID only labels the account here; the Flipkart API never
     // needs it. If the seller does not have one to hand, the application ID
     // identifies the account just as well.
@@ -331,7 +331,7 @@ async fn connect_shopify(
     // Exactly one of the two ways is stored; the other columns stay empty.
     let (access_token_enc, client_id, client_secret_enc) = if access_token.is_empty() {
         let client_id = ask("Client ID", None)?;
-        let client_secret = ask("Client secret", None)?;
+        let client_secret = ask_secret("Client secret")?;
         (None, Some(client_id), Some(encrypt(key, &client_secret)?))
     } else {
         (Some(encrypt(key, &access_token)?), None, None)
@@ -460,6 +460,30 @@ fn ask(question: &str, default: Option<&str>) -> Result<String, Box<dyn std::err
         (true, Some(default)) => Ok(default.to_string()),
         (true, None) => Err(format!("\"{question}\" is required").into()),
     }
+}
+
+/// Like `ask`, but what is typed is not shown (nor left in the terminal's
+/// scrollback). Typing is hidden with `stty` while a terminal is attached;
+/// piped input is read as it is.
+fn ask_secret(question: &str) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    use std::process::{Command, Stdio};
+
+    let terminal = io::stdin().is_terminal();
+    let stty = |arg: &str| {
+        Command::new("stty")
+            .arg(arg)
+            .stdin(Stdio::inherit())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let hidden = terminal && stty("-echo");
+    let answer = ask(&format!("{question} (hidden)"), None);
+    if hidden {
+        stty("echo");
+        eprintln!();
+    }
+    answer
 }
 
 fn encrypt(key: &[u8; 32], secret: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

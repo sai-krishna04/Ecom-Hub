@@ -24,7 +24,17 @@ use crate::marketplace::order::{
 /// Group shipments into orders, in the order the orders first appear.
 pub fn to_common(shipments: &[Value]) -> Vec<CommonOrder> {
     let mut orders: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
     for shipment in shipments {
+        // The same shipment twice (it changed state between two searches)
+        // would count its lines twice: only its first copy is used here (the
+        // fetch already keeps the newest one).
+        if let Some(id) = shipment["shipmentId"].as_str().filter(|id| !id.is_empty()) {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+        }
         let order_ids = shipment_order_ids(shipment);
         // A shipment without order items is kept under its own ID.
         let ids = if order_ids.is_empty() {
@@ -59,15 +69,32 @@ fn shipment_order_ids(shipment: &Value) -> Vec<String> {
 
 fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
     // Only this order's lines (a shipment could in principle mix orders).
-    let lines: Vec<&Value> = shipments
+    let mut lines: Vec<&Value> = Vec::new();
+    for line in shipments
         .iter()
         .flat_map(|shipment| shipment["orderItems"].as_array().into_iter().flatten())
         .filter(|line| text(&line["orderId"]).is_none_or(|id| id == order_id))
-        .collect();
+    {
+        // An order item listed again (in another shipment copy) counts once.
+        let id = text(&line["orderItemId"]);
+        if id.is_some() && lines.iter().any(|known| text(&known["orderItemId"]) == id) {
+            continue;
+        }
+        lines.push(line);
+    }
     let statuses = distinct(lines.iter().filter_map(|line| text(&line["status"])));
     let status = order_status(&statuses);
+    // Money counts the lines still part of the order: a cancelled line of a
+    // partly cancelled order is not paid for. A wholly cancelled order keeps
+    // the value it had.
+    let live: Vec<&Value> = lines
+        .iter()
+        .copied()
+        .filter(|line| text(&line["status"]).as_deref() != Some("CANCELLED"))
+        .collect();
+    let counted: &[&Value] = if live.is_empty() { &lines } else { &live };
     let price = |field: &str| {
-        sum(lines
+        sum(counted
             .iter()
             .map(|line| cents(&line["priceComponents"][field])))
     };
@@ -123,7 +150,7 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
         ship_from: distinct_locations(shipments.iter().filter_map(location)),
         currency: Some("INR".to_string()),
         subtotal: price("customerPrice"),
-        discount: sum(lines.iter().map(|line| promotion(line))),
+        discount: sum(counted.iter().map(|line| promotion(line))),
         shipping: price("shippingCharge"),
         total: price("totalPrice"),
         invoice: invoices.first().map(|invoice| Invoice {
@@ -586,5 +613,27 @@ mod tests {
         assert_eq!(order.status, Status::Cancelled);
         assert_eq!(order.items[0].quantity, 0);
         assert_eq!(order.items[0].ordered_quantity, 1);
+    }
+
+    #[test]
+    fn a_shipment_seen_twice_counts_once() {
+        let first = shipment("S1", "OD7", "PACKED", 100.0);
+        let later = shipment("S1", "OD7", "CANCELLED", 100.0);
+        let orders = to_common(&[first, later]);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].items.len(), 1);
+        assert_eq!(orders[0].total.as_deref(), Some("100.00"));
+    }
+
+    #[test]
+    fn cancelled_lines_are_not_in_the_total() {
+        let mut both = shipment("S1", "OD8", "DELIVERED", 100.0);
+        let mut cancelled = shipment("S2", "OD8", "CANCELLED", 40.0)["orderItems"][0].clone();
+        cancelled["orderItemId"] = json!("OI-2");
+        both["orderItems"].as_array_mut().unwrap().push(cancelled);
+        let order = &to_common(&[both])[0];
+        assert_eq!(order.status, Status::Fulfilled);
+        assert_eq!(order.items.len(), 2);
+        assert_eq!(order.total.as_deref(), Some("100.00"));
     }
 }

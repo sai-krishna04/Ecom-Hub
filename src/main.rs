@@ -45,7 +45,16 @@ async fn main() {
     let http_client = marketplace::http::client().expect("failed to build HTTP client");
 
     // 3. Open the database pool; stop startup if the database is unreachable.
-    let db_pool = match database::connect(&config.database_url).await {
+    // Settings meant for development refuse to start a production server.
+    let problems = config.production_problems();
+    if !problems.is_empty() {
+        for problem in &problems {
+            tracing::error!("APP_ENV=production, but {problem}");
+        }
+        std::process::exit(1);
+    }
+
+    let db_pool = match database::connect_with(&config.database_url, config.database_max_connections).await {
         Ok(pool) => {
             tracing::info!("connected to database");
             pool
@@ -86,6 +95,7 @@ async fn main() {
     //    Everything under /api requires the caller's user ID and secret.
     let mut app = Router::new()
         .route("/health", get(health_check))
+        .route("/ready", get(ready_check))
         .nest("/api", api::router(state.clone()))
         // Shopify OAuth: the App URL and the redirect URL. Not under /api,
         // because Shopify and the seller's browser call them.
@@ -101,12 +111,14 @@ async fn main() {
             ),
         );
     }
-    let app = app
-        // Educational extractor demos.
-        .route("/demo/query", get(demo_query))
-        .route("/demo/orders/{order_id}", get(demo_path))
-        .route("/demo/orders", post(demo_json))
-        .with_state(state);
+    // Educational extractor demos: only outside production.
+    if !state.config.is_production() {
+        app = app
+            .route("/demo/query", get(demo_query))
+            .route("/demo/orders/{order_id}", get(demo_path))
+            .route("/demo/orders", post(demo_json));
+    }
+    let app = app.with_state(state);
 
     let listener = TcpListener::bind(&addr)
         .await
@@ -114,13 +126,59 @@ async fn main() {
 
     tracing::info!("marketplace-middleware listening on {addr}");
 
-    axum::serve(listener, app).await.expect("server error");
+    // On Ctrl+C or SIGTERM (systemd stop, a deploy): stop taking new
+    // requests and let the ones in progress finish (a Shopify token refresh
+    // runs as its own task and completes too).
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("server error");
+    tracing::info!("stopped");
+}
+
+/// Resolves on Ctrl+C, or on SIGTERM where there is one.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    tracing::info!("shutting down: finishing the requests in progress");
+}
+
+// Handler for GET /ready: 200 once the database answers, 503 if not. For a
+// deploy script or a load balancer to wait on.
+async fn ready_check(State(state): State<AppState>) -> (axum::http::StatusCode, Json<Value>) {
+    let database = sqlx::query("SELECT 1").execute(&state.db_pool).await.is_ok();
+    let status = if database {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({ "ready": database, "database": database, "version": env!("APP_VERSION") })),
+    )
 }
 
 // Handler for GET /health: reports that the service is up, which build is
 // running, and which build of the frontend files is on disk (see xtask).
 async fn health_check() -> Json<Value> {
-    let assets_version = std::fs::read_to_string("frontend/dist/version.txt")
+    let assets_version = tokio::fs::read_to_string("frontend/dist/version.txt")
+        .await
         .ok()
         .map(|version| version.trim().to_string());
     Json(json!({

@@ -45,7 +45,9 @@ const NAME: &str = "flipkart";
 /// Flipkart returns at most 20 shipments per page.
 const PAGE_SIZE: u32 = 20;
 
-/// Upper limit of API calls for one date-range request (1000 shipments).
+/// Upper limit of pages for each search (1000 shipments). Each search has
+/// its own allowance, so a busy state never starves the others; the answer
+/// says `complete: false` if any search was cut short.
 const MAX_PAGES: usize = 50;
 
 /// Shipments per details call: Flipkart recommends at most 25.
@@ -73,9 +75,11 @@ pub async fn orders_by_date_range(
         source: Source::Live,
         complete: true,
     };
-    let mut pages_left = MAX_PAGES;
-
     for filter in searches(from_date, to_date) {
+        let mut pages_left = MAX_PAGES;
+        // Page addresses already fetched: one seen again ends this search
+        // (Flipkart handing back the same page would repeat its shipments).
+        let mut seen_pages: Vec<String> = Vec::new();
         // First page of this search.
         let mut request = state
             .http_client
@@ -86,8 +90,7 @@ pub async fn orders_by_date_range(
         loop {
             if pages_left == 0 {
                 list.complete = false;
-                add_details(state, &token, &mut list.orders).await;
-                return Ok(list);
+                break;
             }
             pages_left -= 1;
 
@@ -104,6 +107,12 @@ pub async fn orders_by_date_range(
             match next_page {
                 Some(next_page) if body["hasMore"].as_bool() == Some(true) => {
                     let url = next_page_url(base, next_page)?;
+                    if seen_pages.contains(&url) {
+                        tracing::warn!("{NAME}: the same page came back twice; search ended");
+                        list.complete = false;
+                        break;
+                    }
+                    seen_pages.push(url.clone());
                     request = state.http_client.get(url).bearer_auth(&token);
                 }
                 _ => break,
@@ -111,8 +120,31 @@ pub async fn orders_by_date_range(
         }
     }
 
+    // A shipment that changed state during the searches (e.g. packed, then
+    // cancelled) is in two of them: keep it once, as the later search saw it.
+    list.orders = latest_per_shipment(std::mem::take(&mut list.orders));
     add_details(state, &token, &mut list.orders).await;
     Ok(list)
+}
+
+/// One entry per shipment ID, the last one seen, in first-seen order.
+/// Shipments without an ID are kept as they are.
+fn latest_per_shipment(shipments: Vec<Value>) -> Vec<Value> {
+    let mut kept: Vec<Value> = Vec::with_capacity(shipments.len());
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for shipment in shipments {
+        match shipment["shipmentId"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => match at.get(id) {
+                Some(&index) => kept[index] = shipment,
+                None => {
+                    at.insert(id.to_string(), kept.len());
+                    kept.push(shipment);
+                }
+            },
+            None => kept.push(shipment),
+        }
+    }
+    kept
 }
 
 pub async fn order_by_id(
@@ -151,8 +183,10 @@ pub async fn order_by_id(
 }
 
 /// Attach to each shipment Flipkart's details for it (addresses, courier) as
-/// `details`. A failure here is logged, not returned: the orders are still
-/// worth answering without addresses.
+/// `details`, and its invoice as `invoice`. A failure here is logged, not
+/// returned: the orders are still worth answering without them. Each batch is
+/// tried on its own, so one failed batch (e.g. invoices of shipments not yet
+/// invoiced) does not leave the other batches without theirs.
 async fn add_details(state: &AppState, token: &str, shipments: &mut [Value]) {
     let mut ids: Vec<String> = Vec::new();
     for shipment in shipments.iter() {
@@ -162,28 +196,20 @@ async fn add_details(state: &AppState, token: &str, shipments: &mut [Value]) {
             ids.push(id.to_string());
         }
     }
-    let mut details = true;
-    let mut invoices = true;
     for batch in ids.chunks(DETAILS_BATCH) {
-        if details {
-            match fetch_details(state, token, batch, None).await {
-                Ok(entries) => attach(shipments, entries, "details"),
-                Err(err) => {
-                    tracing::warn!(
-                        "{NAME}: shipment details unavailable, answering without addresses: {err}"
-                    );
-                    details = false;
-                }
-            }
+        match fetch_details(state, token, batch, None).await {
+            Ok(entries) => attach(shipments, entries, "details"),
+            Err(err) => tracing::warn!(
+                "{NAME}: details of {} shipment(s) unavailable, answering without their addresses: {err}",
+                batch.len()
+            ),
         }
-        if invoices {
-            match fetch_details(state, token, batch, Some("invoices")).await {
-                Ok(entries) => attach(shipments, entries, "invoice"),
-                Err(err) => {
-                    tracing::warn!("{NAME}: invoices unavailable, answering without them: {err}");
-                    invoices = false;
-                }
-            }
+        match fetch_details(state, token, batch, Some("invoices")).await {
+            Ok(entries) => attach(shipments, entries, "invoice"),
+            Err(err) => tracing::warn!(
+                "{NAME}: invoices of {} shipment(s) unavailable, answering without them: {err}",
+                batch.len()
+            ),
         }
     }
 }
@@ -324,8 +350,15 @@ mod search_tests {
 /// either way the request only ever goes to the Flipkart API host, because it
 /// carries the access token.
 fn next_page_url(base: &str, next_page: &str) -> Result<String, ApiError> {
+    let base = base.trim_end_matches('/');
     if next_page.starts_with("http") {
-        return if next_page.starts_with(&format!("{base}/")) {
+        // Same scheme, host and port as the API address, compared parsed
+        // (a plain prefix check would accept https://api.flipkart.net.evil).
+        let same_origin = match (url::Url::parse(next_page), url::Url::parse(base)) {
+            (Ok(next), Ok(api)) => next.origin() == api.origin(),
+            _ => false,
+        };
+        return if same_origin {
             Ok(next_page.to_string())
         } else {
             Err(upstream(
