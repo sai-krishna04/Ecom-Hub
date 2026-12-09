@@ -6,8 +6,8 @@ use serde_json::Value;
 use super::NAME;
 use crate::marketplace::order::{
     Address, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Refund, Shipment,
-    ShipmentItem, ShippingLine, Status, TaxLine, Transaction, amount, attributes, cents,
-    distinct_locations, is_cash_on_delivery, lower, money, text, texts, utc,
+    ShipmentItem, ShipmentState, ShippingLine, Status, TaxLine, Transaction, amount, attributes,
+    cents, distinct_locations, is_cash_on_delivery, lower, money, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
@@ -56,9 +56,21 @@ pub fn to_common(order: &Value) -> CommonOrder {
     let payment_methods = texts(&order["paymentGatewayNames"]);
     let tags = texts(&order["tags"]);
 
+    // Returns are kept on the order, not on its fulfillments: an open
+    // return outranks where the parcels are.
+    let states: Vec<ShipmentState> = shipments.iter().map(|s| s.state).collect();
+    let shipment_status = match text(&order["returnStatus"]).as_deref() {
+        _ if cancelled => ShipmentState::Cancelled,
+        Some("RETURN_REQUESTED") => ShipmentState::ReturnRequested,
+        Some("IN_PROGRESS") => ShipmentState::Returning,
+        Some("INSPECTION_COMPLETE" | "RETURNED") => ShipmentState::Returned,
+        _ => ShipmentState::overall(&states, status),
+    };
+
     CommonOrder {
         marketplace: NAME,
         seller_id: None,
+        shipment_status,
         // "#1001" -> "1001": the same value the fetch by order ID accepts.
         order_id: order["name"]
             .as_str()
@@ -299,6 +311,7 @@ fn shipment(fulfillment: &Value) -> Shipment {
         tracking_url: text(&tracking["url"]),
         // "DELIVERED", "IN_TRANSIT", ... where Shopify knows; else SUCCESS.
         status: text(&fulfillment["displayStatus"]).or_else(|| text(&fulfillment["status"])),
+        state: fulfillment_state(fulfillment),
         shipped_at: utc(&fulfillment["createdAt"]),
         in_transit_at: utc(&fulfillment["inTransitAt"]),
         delivered_at: utc(&fulfillment["deliveredAt"]),
@@ -337,6 +350,28 @@ fn assigned_location(assigned: &Value) -> Option<Location> {
 /// The amount of a `MoneyBag`, in the shop's own currency.
 fn shop_amount(money: &Value) -> Option<String> {
     amount(&money["shopMoney"]["amount"])
+}
+
+/// Where a Shopify fulfillment is, in the common words: its display status
+/// (from the courier's tracking), else its own status. "PICKED_UP" here
+/// means the buyer collected it from the store.
+fn fulfillment_state(fulfillment: &Value) -> ShipmentState {
+    use ShipmentState::*;
+    let display = text(&fulfillment["displayStatus"]).unwrap_or_default();
+    match display.as_str() {
+        "CONFIRMED" | "LABEL_PRINTED" | "LABEL_PURCHASED" | "SUBMITTED" => ReadyToShip,
+        "CARRIER_PICKED_UP" | "IN_TRANSIT" | "FULFILLED" | "MARKED_AS_FULFILLED" => InTransit,
+        "OUT_FOR_DELIVERY" | "READY_FOR_PICKUP" => OutForDelivery,
+        "DELIVERED" | "PICKED_UP" => Delivered,
+        "ATTEMPTED_DELIVERY" | "FAILURE" | "NOT_DELIVERED" => DeliveryFailed,
+        "CANCELED" | "LABEL_VOIDED" => Cancelled,
+        _ => match fulfillment["status"].as_str() {
+            Some("SUCCESS") => InTransit,
+            Some("OPEN" | "PENDING") => ReadyToShip,
+            Some("CANCELLED" | "ERROR" | "FAILURE") => Cancelled,
+            _ => Unknown,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -535,5 +570,53 @@ mod tests {
         assert_eq!(json["cancelled_at"], "2026-11-22T10:00:00Z");
         assert_eq!(json["items"][0]["quantity"], 1);
         assert_eq!(json["raw"]["name"], "#1003");
+    }
+
+    #[test]
+    fn an_open_return_outranks_where_the_parcels_are() {
+        let mut order = mock::orders()[0].clone();
+        order["returnStatus"] = serde_json::json!("RETURN_REQUESTED");
+        assert_eq!(
+            to_common(&order).shipment_status,
+            ShipmentState::ReturnRequested
+        );
+        order["returnStatus"] = serde_json::json!("IN_PROGRESS");
+        assert_eq!(to_common(&order).shipment_status, ShipmentState::Returning);
+        order["returnStatus"] = serde_json::json!("RETURNED");
+        assert_eq!(to_common(&order).shipment_status, ShipmentState::Returned);
+    }
+
+    #[test]
+    fn fulfillment_states_in_common_words() {
+        let state = |display: Option<&str>, status: &str| {
+            fulfillment_state(&serde_json::json!({ "displayStatus": display, "status": status }))
+        };
+        assert_eq!(
+            state(Some("IN_TRANSIT"), "SUCCESS"),
+            ShipmentState::InTransit
+        );
+        assert_eq!(
+            state(Some("OUT_FOR_DELIVERY"), "SUCCESS"),
+            ShipmentState::OutForDelivery
+        );
+        assert_eq!(
+            state(Some("DELIVERED"), "SUCCESS"),
+            ShipmentState::Delivered
+        );
+        assert_eq!(
+            state(Some("ATTEMPTED_DELIVERY"), "SUCCESS"),
+            ShipmentState::DeliveryFailed
+        );
+        assert_eq!(
+            state(Some("LABEL_PRINTED"), "SUCCESS"),
+            ShipmentState::ReadyToShip
+        );
+        // Collected from the store by the buyer.
+        assert_eq!(
+            state(Some("PICKED_UP"), "SUCCESS"),
+            ShipmentState::Delivered
+        );
+        assert_eq!(state(None, "SUCCESS"), ShipmentState::InTransit);
+        assert_eq!(state(None, "whatever"), ShipmentState::Unknown);
     }
 }

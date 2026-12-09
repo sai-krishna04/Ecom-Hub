@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use super::NAME;
 use crate::marketplace::order::{
     Address, Attribute, CommonOrder, CommonOrderItem, Fulfillment, Invoice, Location, Shipment,
-    ShipmentItem, Status, TaxLine, amount, cents, distinct_locations, lower, money, sum, text, utc,
+    ShipmentItem, ShipmentState, Status, TaxLine, amount, cents, distinct_locations, lower, money,
+    sum, text, utc,
 };
 
 /// Group shipments into orders, in the order the orders first appear.
@@ -111,7 +112,7 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
         .collect();
     let payment_methods = distinct(lines.iter().filter_map(|line| text(&line["paymentType"])));
 
-    CommonOrder {
+    let mut common = CommonOrder {
         marketplace: NAME,
         order_id: order_id.to_string(),
         status,
@@ -176,11 +177,23 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
                 shipment_id: text(&shipment["shipmentId"]),
                 carrier: courier(shipment, "vendorName"),
                 tracking_number: courier(shipment, "trackingId"),
+                // With what the returns API says on top (see `line_status`).
                 status: {
                     let statuses = distinct(
-                        own_lines(shipment, order_id).filter_map(|line| text(&line["status"])),
+                        own_lines(shipment, order_id)
+                            .filter_map(|line| line_status(line, shipments)),
                     );
                     (!statuses.is_empty()).then(|| statuses.join(", "))
+                },
+                state: {
+                    let states: Vec<ShipmentState> = own_lines(shipment, order_id)
+                        .map(|line| line_state(line_status(line, shipments).as_deref()))
+                        .collect();
+                    let lines_status = order_status(&distinct(
+                        own_lines(shipment, order_id)
+                            .filter_map(|line| line_status(line, shipments)),
+                    ));
+                    ShipmentState::overall(&states, lines_status)
                 },
                 // Only this order's items: a shipment shared with another
                 // order does not list that order's items here.
@@ -207,6 +220,25 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
             .collect(),
         raw: json!({ "orderId": order_id, "shipments": shipments }),
         ..CommonOrder::default()
+    };
+    let states: Vec<ShipmentState> = common.shipments.iter().map(|s| s.state).collect();
+    common.shipment_status = ShipmentState::overall(&states, status);
+    common
+}
+
+/// Where a Flipkart order item is (its status, see `line_status`), in the
+/// common words.
+fn line_state(status: Option<&str>) -> ShipmentState {
+    use ShipmentState::*;
+    match status.unwrap_or_default().to_uppercase().as_str() {
+        "APPROVED" | "ON_HOLD" => NotShipped,
+        "PACKING_IN_PROGRESS" | "PACKED" | "FORM_FAILED" | "READY_TO_DISPATCH" => ReadyToShip,
+        "PICKUP_COMPLETE" | "SHIPPED" => InTransit,
+        "DELIVERED" => Delivered,
+        "RETURN_REQUESTED" => ReturnRequested,
+        "RETURNED" => Returned,
+        "CANCELLED" => Cancelled,
+        _ => Unknown,
     }
 }
 
@@ -689,11 +721,15 @@ mod tests {
         let order = &to_common(&[delivered.clone()])[0];
         assert_eq!(order.status, Status::Returned);
         assert_eq!(order.items[0].status.as_deref(), Some("RETURNED"));
+        assert_eq!(order.shipment_status, ShipmentState::Returned);
 
         delivered["returns"] = json!([{ "orderItemId": line_id, "status": "CREATED" }]);
         let order = &to_common(&[delivered.clone()])[0];
         assert_eq!(order.status, Status::Fulfilled);
         assert_eq!(order.items[0].status.as_deref(), Some("RETURN_REQUESTED"));
+
+        assert_eq!(order.shipments[0].state, ShipmentState::ReturnRequested);
+        assert_eq!(order.shipment_status, ShipmentState::ReturnRequested);
 
         // A cancelled return changes nothing.
         delivered["returns"] = json!([{ "orderItemId": line_id, "status": "CANCELLED" }]);
@@ -726,5 +762,28 @@ mod tests {
             numbers,
             [Some("INV-1".to_string()), Some("INV-2".to_string())]
         );
+    }
+
+    #[test]
+    fn line_states_in_common_words() {
+        assert_eq!(line_state(Some("APPROVED")), ShipmentState::NotShipped);
+        assert_eq!(
+            line_state(Some("READY_TO_DISPATCH")),
+            ShipmentState::ReadyToShip
+        );
+        assert_eq!(
+            line_state(Some("PICKUP_COMPLETE")),
+            ShipmentState::InTransit
+        );
+        assert_eq!(line_state(Some("SHIPPED")), ShipmentState::InTransit);
+        assert_eq!(line_state(Some("DELIVERED")), ShipmentState::Delivered);
+        assert_eq!(
+            line_state(Some("RETURN_REQUESTED")),
+            ShipmentState::ReturnRequested
+        );
+        assert_eq!(line_state(Some("RETURNED")), ShipmentState::Returned);
+        assert_eq!(line_state(Some("CANCELLED")), ShipmentState::Cancelled);
+        assert_eq!(line_state(Some("NEW_WORD")), ShipmentState::Unknown);
+        assert_eq!(line_state(None), ShipmentState::Unknown);
     }
 }

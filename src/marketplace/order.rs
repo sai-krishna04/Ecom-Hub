@@ -36,6 +36,10 @@ pub struct CommonOrder {
     /// "cod" or "prepaid", where the marketplace says.
     pub payment_method: Option<String>,
     pub fulfillment_status: Option<String>,
+    /// Where the order's parcels are, the same words for every marketplace
+    /// (see `ShipmentState`): the one needing attention first, else the
+    /// one furthest behind.
+    pub shipment_status: ShipmentState,
     pub ordered_at: Option<String>,
     pub updated_at: Option<String>,
     pub cancelled_at: Option<String>,
@@ -118,6 +122,77 @@ pub enum Status {
     Fulfilled,
     Cancelled,
     Returned,
+}
+
+/// Where a parcel is, the same words for every marketplace. The
+/// marketplace's own word stays in the shipment's `status`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShipmentState {
+    /// Confirmed, not packed yet.
+    NotShipped,
+    /// Packed or labelled, waiting for the courier.
+    ReadyToShip,
+    /// Handed to the courier, on its way.
+    InTransit,
+    OutForDelivery,
+    Delivered,
+    /// A delivery attempt failed (it may be tried again), or the buyer
+    /// refused the parcel.
+    DeliveryFailed,
+    /// The buyer asked to return it.
+    ReturnRequested,
+    /// On its way back to the seller (a buyer return or an RTO).
+    Returning,
+    /// Back with the seller.
+    Returned,
+    Cancelled,
+    /// Lost or damaged in transit.
+    Lost,
+    /// The marketplace gave a word this app does not know (see `status`),
+    /// or nothing at all.
+    #[default]
+    Unknown,
+}
+
+impl ShipmentState {
+    /// The order's shipment status from its shipments' states. A state that
+    /// needs the seller's attention wins (lost, failed delivery, a return);
+    /// otherwise the shipment furthest behind. Cancelled shipments count
+    /// only when nothing else is left. While the order still has unshipped
+    /// items (`order` open or partly fulfilled), it is not shipped yet.
+    pub fn overall(states: &[ShipmentState], order: Status) -> ShipmentState {
+        use ShipmentState::*;
+        let live: Vec<ShipmentState> = states.iter().copied().filter(|s| *s != Cancelled).collect();
+        if live.is_empty() {
+            return match order {
+                Status::Cancelled => Cancelled,
+                Status::Returned => Returned,
+                _ if !states.is_empty() => Cancelled,
+                Status::Pending | Status::Open | Status::PartiallyFulfilled => NotShipped,
+                Status::Fulfilled => Unknown,
+            };
+        }
+        for urgent in [Lost, DeliveryFailed, Returning, ReturnRequested, Returned] {
+            if live.contains(&urgent) {
+                return urgent;
+            }
+        }
+        let unshipped = matches!(
+            order,
+            Status::Pending | Status::Open | Status::PartiallyFulfilled
+        );
+        [
+            NotShipped,
+            ReadyToShip,
+            InTransit,
+            OutForDelivery,
+            Delivered,
+        ]
+        .into_iter()
+        .find(|step| live.contains(step) || (unshipped && *step == NotShipped))
+        .unwrap_or(Unknown)
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -341,7 +416,11 @@ pub struct Shipment {
     pub service: Option<String>,
     pub tracking_number: Option<String>,
     pub tracking_url: Option<String>,
+    /// The marketplace's own word for where the parcel is, e.g.
+    /// "PICKED_UP", "READY_TO_DISPATCH", "ATTEMPTED_DELIVERY".
     pub status: Option<String>,
+    /// The same in common words (see `ShipmentState`).
+    pub state: ShipmentState,
     pub shipped_at: Option<String>,
     pub in_transit_at: Option<String>,
     pub delivered_at: Option<String>,
@@ -623,5 +702,84 @@ mod cod_tests {
             super::utc(&serde_json::json!("2026-11-20T10:00:00+05:30")).as_deref()
         );
         assert!(super::utc(&serde_json::json!("2026-11-20T10:00:00.250+0530")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod shipment_state_tests {
+    use super::{ShipmentState::*, Status};
+
+    use super::ShipmentState;
+
+    fn overall(states: &[ShipmentState], order: Status) -> ShipmentState {
+        ShipmentState::overall(states, order)
+    }
+
+    #[test]
+    fn the_shipment_furthest_behind_sets_the_order() {
+        assert_eq!(
+            overall(&[Delivered, InTransit], Status::Fulfilled),
+            InTransit
+        );
+        assert_eq!(
+            overall(&[Delivered, Delivered], Status::Fulfilled),
+            Delivered
+        );
+        assert_eq!(
+            overall(&[OutForDelivery], Status::Fulfilled),
+            OutForDelivery
+        );
+    }
+
+    #[test]
+    fn what_needs_attention_wins() {
+        assert_eq!(
+            overall(&[Delivered, DeliveryFailed], Status::Fulfilled),
+            DeliveryFailed
+        );
+        assert_eq!(
+            overall(&[Delivered, ReturnRequested], Status::Fulfilled),
+            ReturnRequested
+        );
+        assert_eq!(
+            overall(&[Returning, ReturnRequested], Status::Fulfilled),
+            Returning
+        );
+        assert_eq!(overall(&[Lost, Returning], Status::Fulfilled), Lost);
+        assert_eq!(overall(&[Delivered, Returned], Status::Fulfilled), Returned);
+    }
+
+    #[test]
+    fn cancelled_shipments_count_only_when_nothing_else_is_left() {
+        assert_eq!(
+            overall(&[Cancelled, Delivered], Status::Fulfilled),
+            Delivered
+        );
+        assert_eq!(overall(&[Cancelled], Status::Cancelled), Cancelled);
+        assert_eq!(overall(&[Cancelled], Status::Open), Cancelled);
+    }
+
+    #[test]
+    fn unshipped_items_keep_the_order_not_shipped() {
+        assert_eq!(overall(&[], Status::Open), NotShipped);
+        assert_eq!(overall(&[], Status::Pending), NotShipped);
+        assert_eq!(
+            overall(&[Delivered], Status::PartiallyFulfilled),
+            NotShipped
+        );
+        assert_eq!(overall(&[], Status::Cancelled), Cancelled);
+        assert_eq!(overall(&[], Status::Returned), Returned);
+        // Shipped, but the marketplace sent no parcels: not guessed.
+        assert_eq!(overall(&[], Status::Fulfilled), Unknown);
+        assert_eq!(overall(&[Unknown], Status::Fulfilled), Unknown);
+    }
+
+    #[test]
+    fn states_are_snake_case_words() {
+        assert_eq!(
+            serde_json::to_value(OutForDelivery).unwrap(),
+            "out_for_delivery"
+        );
+        assert_eq!(serde_json::to_value(NotShipped).unwrap(), "not_shipped");
     }
 }

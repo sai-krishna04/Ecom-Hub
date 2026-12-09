@@ -155,6 +155,30 @@ Authorization: Bearer <secret>
 | GET | `/api/info` | app name and environment |
 | GET | `/health`, `/ready` | liveness and readiness (no login) |
 
+### Shipment status
+
+Every order has `shipment_status`, and every shipment a `state`, in the same
+words for all three marketplaces (the marketplace's own word stays in the
+shipment's `status`):
+
+| State | Meaning |
+|---|---|
+| `not_shipped` | confirmed, not packed yet |
+| `ready_to_ship` | packed or labelled, waiting for the courier |
+| `in_transit` | with the courier |
+| `out_for_delivery` | out for delivery |
+| `delivered` | delivered |
+| `delivery_failed` | a delivery attempt failed, or the buyer refused it |
+| `return_requested` | the buyer asked to return it |
+| `returning` | on its way back (buyer return or RTO) |
+| `returned` | back with the seller |
+| `cancelled` | cancelled |
+| `lost` | lost or damaged in transit |
+| `unknown` | a word not known yet (see `status`) |
+
+The order's `shipment_status` is the state needing attention first (lost,
+failed delivery, a return), else the shipment furthest behind.
+
 `seller_id` is needed only when the organization has several sellers on that
 marketplace. An answer with `"complete": false` means the marketplace had more
 than could be fetched in time; ask again for a smaller range.

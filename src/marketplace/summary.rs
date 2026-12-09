@@ -10,6 +10,9 @@
 //! items:        [ { serial_no, item_id, sku, name, uom, quantity,
 //!                   unit_price, tax, image_url } ]
 //! transactions: [ { transaction_id, type, amount, method, status, date } ]
+//! shipment_status
+//! shipments:    [ { shipment_id, state, status, carrier, tracking_number,
+//!                   tracking_url, shipped_at, delivered_at } ]
 //! ```
 //!
 //! It is built from the full common format (`order`), which stays available
@@ -68,7 +71,29 @@ pub fn summary(order: &Value) -> Value {
         // false: the order has more lines than were fetched (Shopify).
         "items_complete": order["items_complete"].as_bool().unwrap_or(true),
         "transactions": transactions(order),
+        // Where the parcels are, in common words (see `ShipmentState`).
+        "shipment_status": order["shipment_status"],
+        "shipments": shipments(order),
     })
+}
+
+/// Each parcel: where it is (`state`, common words; `status`, the
+/// marketplace's own) and how to track it.
+fn shipments(order: &Value) -> Vec<Value> {
+    list(&order["shipments"])
+        .map(|shipment| {
+            json!({
+                "shipment_id": shipment["shipment_id"],
+                "state": shipment["state"],
+                "status": shipment["status"],
+                "carrier": shipment["carrier"],
+                "tracking_number": shipment["tracking_number"],
+                "tracking_url": shipment["tracking_url"],
+                "shipped_at": shipment["shipped_at"],
+                "delivered_at": shipment["delivered_at"],
+            })
+        })
+        .collect()
 }
 
 /// The first value that is not null.
@@ -306,6 +331,22 @@ mod tests {
         assert_eq!(short["transactions"][0]["type"], "sale");
         assert_eq!(short["transactions"][0]["method"], "razorpay");
         assert!(short.get("raw").is_none());
+        assert_eq!(short["shipments"], json!([]));
+    }
+
+    #[test]
+    fn shipments_keep_their_state_and_tracking() {
+        let order = json!({
+            "shipment_status": "in_transit",
+            "shipments": [{ "shipment_id": "S1", "state": "in_transit", "status": "PICKED_UP",
+                            "carrier": "ATS", "tracking_number": "3759", "items": [] }]
+        });
+        let short = summary(&order);
+        assert_eq!(short["shipment_status"], "in_transit");
+        assert_eq!(short["shipments"][0]["state"], "in_transit");
+        assert_eq!(short["shipments"][0]["status"], "PICKED_UP");
+        assert_eq!(short["shipments"][0]["tracking_number"], "3759");
+        assert!(short["shipments"][0].get("items").is_none());
     }
 
     #[test]

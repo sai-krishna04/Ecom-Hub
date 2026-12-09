@@ -9,8 +9,8 @@ use serde_json::Value;
 use super::NAME;
 use crate::marketplace::order::{
     Address, Attribute, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Shipment,
-    ShipmentItem, Status, amount, cents, distinct_locations, is_cash_on_delivery, lower, money,
-    sum, text, texts, utc,
+    ShipmentItem, ShipmentState, Status, amount, cents, distinct_locations, is_cash_on_delivery,
+    lower, money, sum, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
@@ -31,6 +31,7 @@ pub fn to_common(order: &Value) -> CommonOrder {
             tracking_number: text(&package["trackingNumber"]),
             status: text(&package["packageStatus"]["detailedStatus"])
                 .or_else(|| text(&package["packageStatus"]["status"])),
+            state: package_state(&package["packageStatus"]),
             shipped_at: utc(&package["shipTime"]),
             items: list(&package["packageItems"])
                 .map(|item| ShipmentItem {
@@ -123,6 +124,10 @@ pub fn to_common(order: &Value) -> CommonOrder {
             .flatten(),
         cancel_reason,
         fulfillment_status: marketplace_status.as_deref().map(str::to_lowercase),
+        shipment_status: ShipmentState::overall(
+            &shipments.iter().map(|s| s.state).collect::<Vec<_>>(),
+            status,
+        ),
         marketplace_status,
         ordered_at: utc(&order["createdTime"]),
         updated_at: utc(&order["lastUpdatedTime"]),
@@ -212,6 +217,45 @@ fn returned_or(packages: &Value, status: Status) -> Status {
         Status::Returned
     } else {
         status
+    }
+}
+
+/// Where an Amazon package is (`packageStatus`), in the common words: the
+/// detailed status where Amazon gives one, else the main one.
+fn package_state(package_status: &Value) -> ShipmentState {
+    use ShipmentState::*;
+    let word = |key| {
+        text(&package_status[key])
+            .unwrap_or_default()
+            .to_uppercase()
+    };
+    let detailed = match word("detailedStatus").as_str() {
+        "PENDING_SCHEDULE" | "PENDING_PICK_UP" | "PENDING_DROP_OFF" => ReadyToShip,
+        "PICKED_UP" | "DROPPED_OFF" | "AT_ORIGIN_FC" | "AT_DESTINATION_FC" | "IN_TRANSIT" => {
+            InTransit
+        }
+        "OUT_FOR_DELIVERY" => OutForDelivery,
+        "DELIVERED" => Delivered,
+        "REJECTED_BY_BUYER" | "UNDELIVERABLE" | "DELIVERY_ATTEMPTED" | "DELIVERY_FAILED" => {
+            DeliveryFailed
+        }
+        "RETURNING_TO_SELLER" => Returning,
+        "RETURNED_TO_SELLER" => Returned,
+        "LABEL_CANCELLED" | "CANCELLED" => Cancelled,
+        "LOST" | "DAMAGED" => Lost,
+        _ => Unknown,
+    };
+    if detailed != Unknown {
+        return detailed;
+    }
+    match word("status").as_str() {
+        "PENDING" => ReadyToShip,
+        "IN_TRANSIT" => InTransit,
+        "OUT_FOR_DELIVERY" => OutForDelivery,
+        "DELIVERED" => Delivered,
+        "UNDELIVERABLE" => DeliveryFailed,
+        "CANCELLED" => Cancelled,
+        _ => Unknown,
     }
 }
 
@@ -526,5 +570,62 @@ mod tests {
         let common = to_common(&prepaid);
         assert_eq!(common.payment_method.as_deref(), Some("prepaid"));
         assert_eq!(common.cancelled_at, None);
+    }
+
+    #[test]
+    fn package_states_in_common_words() {
+        let state = |status: &str, detailed: &str| {
+            package_state(&json!({ "status": status, "detailedStatus": detailed }))
+        };
+        assert_eq!(
+            state("PENDING", "PENDING_PICK_UP"),
+            ShipmentState::ReadyToShip
+        );
+        assert_eq!(state("IN_TRANSIT", "PICKED_UP"), ShipmentState::InTransit);
+        assert_eq!(
+            state("IN_TRANSIT", "OUT_FOR_DELIVERY"),
+            ShipmentState::OutForDelivery
+        );
+        assert_eq!(state("DELIVERED", "DELIVERED"), ShipmentState::Delivered);
+        assert_eq!(
+            state("UNDELIVERABLE", "RETURNING_TO_SELLER"),
+            ShipmentState::Returning
+        );
+        assert_eq!(
+            state("UNDELIVERABLE", "RETURNED_TO_SELLER"),
+            ShipmentState::Returned
+        );
+        assert_eq!(
+            state("UNDELIVERABLE", "REJECTED_BY_BUYER"),
+            ShipmentState::DeliveryFailed
+        );
+        assert_eq!(
+            state("CANCELLED", "LABEL_CANCELLED"),
+            ShipmentState::Cancelled
+        );
+        // A detailed word not known yet: the main status still tells.
+        assert_eq!(
+            state("IN_TRANSIT", "SOMETHING_NEW"),
+            ShipmentState::InTransit
+        );
+        assert_eq!(state("", ""), ShipmentState::Unknown);
+    }
+
+    #[test]
+    fn the_order_shows_where_its_packages_are() {
+        let mut order = json!({
+            "orderId": "408-1", "fulfillment": { "fulfillmentStatus": "SHIPPED" },
+            "packages": [
+                { "packageReferenceId": "1", "packageStatus": { "status": "DELIVERED", "detailedStatus": "DELIVERED" } },
+                { "packageReferenceId": "2", "packageStatus": { "status": "IN_TRANSIT", "detailedStatus": "OUT_FOR_DELIVERY" } }
+            ]
+        });
+        let common = to_common(&order);
+        assert_eq!(common.shipments[1].state, ShipmentState::OutForDelivery);
+        assert_eq!(common.shipment_status, ShipmentState::OutForDelivery);
+
+        order["fulfillment"]["fulfillmentStatus"] = json!("UNSHIPPED");
+        order["packages"] = json!([]);
+        assert_eq!(to_common(&order).shipment_status, ShipmentState::NotShipped);
     }
 }
