@@ -8,17 +8,24 @@
 //! 2. No credentials stored yet  -> "not connected" error.
 //! 3. Credentials stored         -> get an access token and call the real API.
 //!
-//! Orders are returned in the marketplace's own format, unchanged.
+//! The modules fetch orders in each marketplace's own format; `Marketplace`
+//! converts them to the common OMS format (`order`) with each marketplace's
+//! `convert` module, so every answer has the same shape.
 
 pub mod amazon;
 pub mod flipkart;
+pub mod http;
+pub mod order;
+pub mod request_log;
 pub mod shopify;
+pub mod summary;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
-use reqwest::{RequestBuilder, StatusCode};
 use serde_json::Value;
 
 use crate::{error::ApiError, state::AppState};
+
+pub use http::{send, send_once};
 
 /// Where the orders in an answer came from.
 #[derive(Clone, Copy)]
@@ -81,15 +88,44 @@ impl Marketplace {
         from_date: NaiveDate,
         to_date: NaiveDate,
     ) -> Result<OrderList, ApiError> {
-        match self {
-            Self::Amazon => amazon::orders_by_date_range(state, user_id, from_date, to_date).await,
-            Self::Flipkart => {
-                flipkart::orders_by_date_range(state, user_id, from_date, to_date).await
+        let fetch = async {
+            match self {
+                Self::Amazon => {
+                    amazon::orders_by_date_range(state, user_id, from_date, to_date).await
+                }
+                Self::Flipkart => {
+                    flipkart::orders_by_date_range(state, user_id, from_date, to_date).await
+                }
+                Self::Shopify => {
+                    shopify::orders_by_date_range(state, user_id, from_date, to_date).await
+                }
             }
-            Self::Shopify => {
-                shopify::orders_by_date_range(state, user_id, from_date, to_date).await
-            }
+        };
+        let mut list = request_log::scope(user_id, "orders_by_date_range", fetch).await?;
+        let seller = self.seller_id(state, user_id).await;
+        list.orders = match self {
+            Self::Amazon => list
+                .orders
+                .iter()
+                .map(amazon::convert::to_common)
+                .map(json)
+                .collect(),
+            // Shipments, grouped into orders.
+            Self::Flipkart => flipkart::convert::to_common(&list.orders)
+                .into_iter()
+                .map(json)
+                .collect(),
+            Self::Shopify => list
+                .orders
+                .iter()
+                .map(shopify::convert::to_common)
+                .map(json)
+                .collect(),
+        };
+        for order in &mut list.orders {
+            set_seller(order, seller.as_deref());
         }
+        Ok(list)
     }
 
     /// One order of one user, looked up by the marketplace's order ID.
@@ -99,12 +135,71 @@ impl Marketplace {
         user_id: &str,
         order_id: &str,
     ) -> Result<OrderLookup, ApiError> {
-        match self {
-            Self::Amazon => amazon::order_by_id(state, user_id, order_id).await,
-            Self::Flipkart => flipkart::order_by_id(state, user_id, order_id).await,
-            Self::Shopify => shopify::order_by_id(state, user_id, order_id).await,
+        let fetch = async {
+            match self {
+                Self::Amazon => amazon::order_by_id(state, user_id, order_id).await,
+                Self::Flipkart => flipkart::order_by_id(state, user_id, order_id).await,
+                Self::Shopify => shopify::order_by_id(state, user_id, order_id).await,
+            }
+        };
+        let mut lookup = request_log::scope(user_id, "order_by_id", fetch).await?;
+        lookup.order = lookup.order.and_then(|raw| match self {
+            Self::Amazon => Some(json(amazon::convert::to_common(&raw))),
+            // { orderId, shipments: [...] }: the order this ID names.
+            Self::Flipkart => {
+                let shipments = raw["shipments"].as_array().cloned().unwrap_or_default();
+                let mut orders = flipkart::convert::to_common(&shipments);
+                let wanted = orders.iter().position(|order| order.order_id == order_id);
+                wanted
+                    .or((!orders.is_empty()).then_some(0))
+                    .map(|index| json(orders.swap_remove(index)))
+            }
+            Self::Shopify => Some(json(shopify::convert::to_common(&raw))),
+        });
+        if let Some(order) = lookup.order.as_mut() {
+            set_seller(order, self.seller_id(state, user_id).await.as_deref());
         }
+        Ok(lookup)
     }
+
+    /// The seller account the user's orders come from: Amazon's seller ID
+    /// (merchant token), Flipkart's seller ID, or the Shopify store's name
+    /// (4967a2-2 for 4967a2-2.myshopify.com). `None` if it is not stored.
+    async fn seller_id(self, state: &AppState, user_id: &str) -> Option<String> {
+        let sql = match self {
+            Self::Amazon => "SELECT seller_id FROM amazon_cred WHERE user_id = $1 AND is_active",
+            Self::Flipkart => {
+                "SELECT seller_id FROM flipkart_cred WHERE user_id = $1 AND is_active"
+            }
+            Self::Shopify => {
+                "SELECT shop_domain FROM shopify_cred WHERE user_id = $1 AND is_active"
+            }
+        };
+        let value: Option<String> = sqlx::query_scalar(sql)
+            .bind(user_id)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|err| tracing::warn!("{}: could not read the seller ID: {err}", self.code()))
+            .ok()
+            .flatten();
+        let value = value?.trim().trim_end_matches(".myshopify.com").to_string();
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+/// Put the seller ID on an order (JSON in the common format).
+fn set_seller(order: &mut Value, seller: Option<&str>) {
+    if let Some(map) = order.as_object_mut() {
+        map.insert(
+            "seller_id".to_string(),
+            seller.map_or(Value::Null, Value::from),
+        );
+    }
+}
+
+/// A common order as the JSON the API sends.
+fn json(order: order::CommonOrder) -> Value {
+    serde_json::to_value(order).expect("a common order is plain data")
 }
 
 // ---------------------------------------------------------------------------
@@ -142,52 +237,6 @@ fn utc_text(time: DateTime<FixedOffset>) -> String {
 // ---------------------------------------------------------------------------
 // HTTP helpers shared by the marketplace modules.
 // ---------------------------------------------------------------------------
-
-/// Send a request and return the status with the body parsed as JSON
-/// (`Value::Null` if the body is empty or not JSON).
-async fn send(marketplace: &str, request: RequestBuilder) -> Result<(StatusCode, Value), ApiError> {
-    // A failure to connect (for example a brief DNS or network drop) means
-    // the request never reached the marketplace, so it is safe to try once more.
-    let second_try = request.try_clone();
-    let mut result = request.send().await;
-    if let (Err(err), Some(second_try)) = (&result, second_try)
-        && err.is_connect()
-    {
-        tracing::warn!("{marketplace}: could not connect, trying once more");
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        result = second_try.send().await;
-    }
-
-    let response = result.map_err(|err| {
-        // `without_url`: a URL can carry identifiers we do not want in logs.
-        tracing::error!(
-            "{marketplace}: request failed: {}",
-            describe(&err.without_url())
-        );
-        upstream(marketplace, "could not reach the marketplace")
-    })?;
-    let status = response.status();
-    let text = response.text().await.map_err(|err| {
-        tracing::error!(
-            "{marketplace}: reading the response failed: {}",
-            err.without_url()
-        );
-        upstream(marketplace, "the marketplace sent an unreadable response")
-    })?;
-    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
-}
-
-/// An error with its underlying causes ("error sending request: timed out"),
-/// because the first line alone rarely says what went wrong.
-fn describe(err: &dyn std::error::Error) -> String {
-    let mut text = err.to_string();
-    let mut cause = err.source();
-    while let Some(inner) = cause {
-        text.push_str(&format!(": {inner}"));
-        cause = inner.source();
-    }
-    text
-}
 
 /// The error for a user who has stored no credentials for this marketplace.
 fn not_connected(marketplace: &str) -> ApiError {

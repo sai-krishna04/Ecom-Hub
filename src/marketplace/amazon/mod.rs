@@ -21,6 +21,7 @@
 //! Errors:         { "errors": [ { "code": "...", "message": "..." } ] }
 //! ```
 
+pub mod convert;
 mod sandbox;
 
 use chrono::{Duration, NaiveDate, Utc};
@@ -39,9 +40,39 @@ const NAME: &str = "amazon";
 /// minutes, so one request never fetches more than 20 pages (2000 orders).
 const MAX_PAGES: usize = 20;
 
-/// Extra parts of an order to ask for. Buyer and recipient details are left
-/// out: they are personal data and need extra roles on the Amazon app.
-const INCLUDED_DATA: &str = "FULFILLMENT,PROCEEDS";
+/// Extra parts of an order to ask for, most first: every part Amazon offers.
+/// BUYER gives the buyer's name and (masked) e-mail, RECIPIENT the delivery
+/// address, TAX the buyer's tax registration, PAYMENT payment and financing
+/// details; PACKAGES the parcels, PROCEEDS / EXPENSE / PROMOTION the money,
+/// CANCELLATION why an order was cancelled.
+///
+/// Amazon treats buyer, recipient, tax and payment as personal data and may
+/// refuse them to an app without the restricted role. Each refusal (400 or
+/// 403) moves one step down and asks again; a refusal of the last step is a
+/// real error.
+const INCLUDED_DATA_STEPS: [&str; 3] = [
+    "BUYER,RECIPIENT,TAX,PAYMENT,FULFILLMENT,PROCEEDS,EXPENSE,PROMOTION,CANCELLATION,PACKAGES",
+    "RECIPIENT,FULFILLMENT,PROCEEDS,EXPENSE,PROMOTION,CANCELLATION,PACKAGES",
+    "FULFILLMENT,PROCEEDS,EXPENSE,PROMOTION,CANCELLATION,PACKAGES",
+];
+const INCLUDED_DATA: &str = INCLUDED_DATA_STEPS[0];
+
+/// What to ask for after Amazon answered `status` to a request that asked
+/// for `included_data`; `None` if this is not worth another try.
+fn after_refusal(status: StatusCode, included_data: &str) -> Option<&'static str> {
+    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+        return None;
+    }
+    let step = INCLUDED_DATA_STEPS
+        .iter()
+        .position(|step| *step == included_data)?;
+    let next = INCLUDED_DATA_STEPS.get(step + 1).copied()?;
+    tracing::warn!(
+        "{NAME}: {} refused (the app may lack the restricted role); asking for {next}",
+        included_data
+    );
+    Some(next)
+}
 
 /// Amazon requires every request to identify the calling application.
 const USER_AGENT: &str = "marketplace-middleware/0.1 (Language=Rust)";
@@ -107,6 +138,23 @@ pub async fn orders_by_date_range(
         }
 
         let (status, body) = send(NAME, request).await?;
+        let included = query
+            .iter()
+            .find(|(name, _)| *name == "includedData")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        // Only the first page can be refused for this; the sandbox is fixed.
+        if !sandbox
+            && next_token.is_none()
+            && let Some(next) = after_refusal(status, &included)
+        {
+            for (name, value) in query.iter_mut() {
+                if *name == "includedData" {
+                    *value = next.to_string();
+                }
+            }
+            continue;
+        }
         if status != StatusCode::OK {
             return Err(api_error(status, &body));
         }
@@ -150,14 +198,23 @@ pub async fn order_by_id(
         .map_err(|_| upstream(NAME, "the API address is not a valid URL"))?
         .extend(["orders", "2026-01-01", "orders", order_id]);
 
-    let request = state
-        .http_client
-        .get(url)
-        .header("x-amz-access-token", &token)
-        .header("user-agent", USER_AGENT)
-        .query(&[("includedData", included_data)]);
+    let get = |included_data: &str| {
+        state
+            .http_client
+            .get(url.clone())
+            .header("x-amz-access-token", &token)
+            .header("user-agent", USER_AGENT)
+            .query(&[("includedData", included_data)])
+    };
 
-    let (status, body) = send(NAME, request).await?;
+    let mut asked = included_data;
+    let (mut status, mut body) = send(NAME, get(asked)).await?;
+    while !state.config.amazon_sandbox
+        && let Some(next) = after_refusal(status, asked)
+    {
+        asked = next;
+        (status, body) = send(NAME, get(asked)).await?;
+    }
     match status {
         StatusCode::OK => Ok(OrderLookup {
             order: body.get("order").filter(|order| !order.is_null()).cloned(),
@@ -310,4 +367,29 @@ fn api_error(status: StatusCode, body: &Value) -> ApiError {
         None => message.to_string(),
     };
     upstream(NAME, format!("{code}: {reason} (HTTP {})", status.as_u16()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_asks_for_less_step_by_step() {
+        let [all, recipient, none] = INCLUDED_DATA_STEPS;
+        assert_eq!(after_refusal(StatusCode::FORBIDDEN, all), Some(recipient));
+        assert_eq!(
+            after_refusal(StatusCode::BAD_REQUEST, recipient),
+            Some(none)
+        );
+        // Nothing personal left to give up: the error is reported.
+        assert_eq!(after_refusal(StatusCode::FORBIDDEN, none), None);
+        // Other failures are not about personal data.
+        assert_eq!(after_refusal(StatusCode::UNAUTHORIZED, all), None);
+        assert_eq!(after_refusal(StatusCode::TOO_MANY_REQUESTS, all), None);
+        // A sandbox value (not one of the steps) is never changed.
+        assert_eq!(
+            after_refusal(StatusCode::BAD_REQUEST, "RECIPIENT,PROCEEDS,FULFILLMENT"),
+            None
+        );
+    }
 }

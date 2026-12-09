@@ -6,9 +6,10 @@ mod crypto;
 mod database;
 mod error;
 mod marketplace;
+mod schema;
 mod state;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
@@ -27,7 +28,7 @@ async fn main() {
     dotenvy::dotenv().ok();
 
     // 1. Load configuration.
-    let config = AppConfig::from_env();
+    let config = Arc::new(AppConfig::from_env());
 
     // With arguments, run a terminal command (see `cli`) and exit instead of
     // starting the server.
@@ -41,10 +42,7 @@ async fn main() {
     let addr = format!("{}:{}", config.server_host, config.server_port);
 
     // 2. Build the one HTTP client the whole app will share.
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("failed to build HTTP client");
+    let http_client = marketplace::http::client().expect("failed to build HTTP client");
 
     // 3. Open the database pool; stop startup if the database is unreachable.
     let db_pool = match database::connect(&config.database_url).await {
@@ -58,18 +56,52 @@ async fn main() {
         }
     };
 
+    // Like Frappe: tell, do not act. The schema changes only with `migrate`.
+    match schema::pending(&db_pool).await {
+        Ok(models) if !models.is_empty() => {
+            let names: Vec<&str> = models.iter().map(|(name, _, _)| name.as_str()).collect();
+            tracing::warn!(
+                "the database is behind the models ({}); run: marketplace-middleware migrate",
+                names.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!("could not compare the database with the models: {err}"),
+    }
+
+    // Keep a raw log of marketplace requests and answers, if enabled.
+    if config.marketplace_log_days > 0 {
+        marketplace::request_log::enable(db_pool.clone());
+        marketplace::request_log::clean_up_every_hour(db_pool.clone(), config.marketplace_log_days);
+    }
+
     // 4. Bundle everything handlers need into AppState.
     let state = AppState {
-        config: Arc::new(config),
+        config,
         http_client,
         db_pool,
     };
 
     // 5. Build the router and attach the shared state.
     //    Everything under /api requires the caller's user ID and secret.
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/health", get(health_check))
         .nest("/api", api::router(state.clone()))
+        // Shopify OAuth: the App URL and the redirect URL. Not under /api,
+        // because Shopify and the seller's browser call them.
+        .merge(marketplace::shopify::oauth::router());
+    if state.config.shopify_mock {
+        tracing::warn!("SHOPIFY_MOCK is on: Shopify calls go to the built-in mock, not to Shopify");
+        let shopify_app = state.config.shopify_app.as_ref().expect("set in mock mode");
+        app = app.nest(
+            "/mock/shopify",
+            marketplace::shopify::mock::router(
+                &shopify_app.client_secret,
+                &shopify_app.redirect_url,
+            ),
+        );
+    }
+    let app = app
         // Educational extractor demos.
         .route("/demo/query", get(demo_query))
         .route("/demo/orders/{order_id}", get(demo_path))
@@ -85,9 +117,17 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
-// Handler for GET /health: reports that the service is up.
+// Handler for GET /health: reports that the service is up, which build is
+// running, and which build of the frontend files is on disk (see xtask).
 async fn health_check() -> Json<Value> {
-    Json(json!({ "status": "running" }))
+    let assets_version = std::fs::read_to_string("frontend/dist/version.txt")
+        .ok()
+        .map(|version| version.trim().to_string());
+    Json(json!({
+        "status": "running",
+        "version": env!("APP_VERSION"),
+        "assets_version": assets_version,
+    }))
 }
 
 // Handler for GET /api/info: reads app name and environment from shared state.

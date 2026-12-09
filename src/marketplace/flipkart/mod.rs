@@ -19,10 +19,21 @@
 //!
 //! By order ID:    GET /sellers/v3/shipments?orderIds={orderId}
 //!   -> { "shipments": [ ... ] }
+//!
+//! Then, for addresses: GET /sellers/v3/shipments/{id},{id},...  (25 at a time)
+//!   -> per shipment: deliveryAddress, sellerAddress, buyerDetails,
+//!      subShipments (courier and tracking), ...
+//!   Each entry is attached to its shipment as `details`.
+//! And invoices:   GET /sellers/v3/shipments/{id},{id},.../invoices  (JSON)
+//!   -> invoice number and date, per-item invoice amount and GST rates;
+//!   attached to each shipment as `invoice`.
+//!   If either call fails, the orders are still answered without that part.
 //! ```
 
+pub mod convert;
+
 use chrono::NaiveDate;
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -36,6 +47,9 @@ const PAGE_SIZE: u32 = 20;
 
 /// Upper limit of API calls for one date-range request (1000 shipments).
 const MAX_PAGES: usize = 50;
+
+/// Shipments per details call: Flipkart recommends at most 25.
+const DETAILS_BATCH: usize = 25;
 
 // ---------------------------------------------------------------------------
 // The two fetches
@@ -72,6 +86,7 @@ pub async fn orders_by_date_range(
         loop {
             if pages_left == 0 {
                 list.complete = false;
+                add_details(state, &token, &mut list.orders).await;
                 return Ok(list);
             }
             pages_left -= 1;
@@ -96,6 +111,7 @@ pub async fn orders_by_date_range(
         }
     }
 
+    add_details(state, &token, &mut list.orders).await;
     Ok(list)
 }
 
@@ -119,7 +135,8 @@ pub async fn order_by_id(
     let (status, body) = send(NAME, request).await?;
     match status {
         StatusCode::OK => {
-            let shipments = body["shipments"].as_array().cloned().unwrap_or_default();
+            let mut shipments = body["shipments"].as_array().cloned().unwrap_or_default();
+            add_details(state, &token, &mut shipments).await;
             Ok(OrderLookup {
                 order: as_order(order_id, shipments),
                 source: Source::Live,
@@ -133,6 +150,110 @@ pub async fn order_by_id(
     }
 }
 
+/// Attach to each shipment Flipkart's details for it (addresses, courier) as
+/// `details`. A failure here is logged, not returned: the orders are still
+/// worth answering without addresses.
+async fn add_details(state: &AppState, token: &str, shipments: &mut [Value]) {
+    let mut ids: Vec<String> = Vec::new();
+    for shipment in shipments.iter() {
+        if let Some(id) = shipment["shipmentId"].as_str().filter(|id| !id.is_empty())
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_string());
+        }
+    }
+    let mut details = true;
+    let mut invoices = true;
+    for batch in ids.chunks(DETAILS_BATCH) {
+        if details {
+            match fetch_details(state, token, batch, None).await {
+                Ok(entries) => attach(shipments, entries, "details"),
+                Err(err) => {
+                    tracing::warn!(
+                        "{NAME}: shipment details unavailable, answering without addresses: {err}"
+                    );
+                    details = false;
+                }
+            }
+        }
+        if invoices {
+            match fetch_details(state, token, batch, Some("invoices")).await {
+                Ok(entries) => attach(shipments, entries, "invoice"),
+                Err(err) => {
+                    tracing::warn!("{NAME}: invoices unavailable, answering without them: {err}");
+                    invoices = false;
+                }
+            }
+        }
+    }
+}
+
+/// The details (`part` None) or another part, e.g. "invoices", of shipments.
+async fn fetch_details(
+    state: &AppState,
+    token: &str,
+    ids: &[String],
+    part: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let mut url = details_url(&state.config.flipkart_api_url, ids)?;
+    if let Some(part) = part {
+        url.path_segments_mut()
+            .map_err(|()| "the Flipkart API address cannot take a path".to_string())?
+            .push(part);
+    }
+    // The invoice call answers with a PDF unless JSON is asked for.
+    let request = state
+        .http_client
+        .get(url)
+        .bearer_auth(token)
+        .header("accept", "application/json");
+    let (status, body) = send(NAME, request)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    if status != StatusCode::OK {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    // Documented as a list under "shipments" (details) or "invoices"
+    // (sometimes a single object); accept a bare list as well.
+    let entries = ["shipments", "invoices", "invoice"]
+        .iter()
+        .find_map(|key| match &body[*key] {
+            Value::Array(list) => Some(list.clone()),
+            Value::Object(_) => Some(vec![body[*key].clone()]),
+            _ => None,
+        })
+        .or_else(|| body.as_array().cloned())
+        .unwrap_or_default();
+    Ok(entries)
+}
+
+/// `{base}/sellers/v3/shipments/{id},{id},...`. The IDs go in as one path
+/// segment, so they are escaped, not pasted.
+fn details_url(base: &str, ids: &[String]) -> Result<Url, String> {
+    let mut url = Url::parse(base).map_err(|err| err.to_string())?;
+    url.path_segments_mut()
+        .map_err(|()| "the Flipkart API address cannot take a path".to_string())?
+        .pop_if_empty()
+        .extend(["sellers", "v3", "shipments", &ids.join(",")]);
+    Ok(url)
+}
+
+/// Put each entry on the shipment with its `shipmentId`, under `key`.
+fn attach(shipments: &mut [Value], entries: Vec<Value>, key: &str) {
+    for entry in entries {
+        let Some(id) = entry["shipmentId"].as_str().map(str::to_string) else {
+            continue;
+        };
+        for shipment in shipments.iter_mut() {
+            if shipment["shipmentId"].as_str() == Some(&id)
+                && let Some(object) = shipment.as_object_mut()
+            {
+                object.insert(key.to_string(), entry.clone());
+            }
+        }
+    }
+}
+
 /// An order is the list of its shipments; no shipments means no such order.
 fn as_order(order_id: &str, shipments: Vec<Value>) -> Option<Value> {
     (!shipments.is_empty()).then(|| json!({ "orderId": order_id, "shipments": shipments }))
@@ -140,7 +261,7 @@ fn as_order(order_id: &str, shipments: Vec<Value>) -> Option<Value> {
 
 /// The filters that together cover every shipment ordered in the date range.
 /// Flipkart requires a `type` on each search and, for some types, a further
-/// split, so one date range needs six searches.
+/// split, so one date range needs eight searches.
 fn searches(from_date: NaiveDate, to_date: NaiveDate) -> Vec<Value> {
     // Flipkart reads these as ISO date-times; the +05:30 offset is explicit.
     let order_date = json!({
@@ -154,13 +275,17 @@ fn searches(from_date: NaiveDate, to_date: NaiveDate) -> Vec<Value> {
         "orderDate": order_date,
     })];
     // Dispatched shipments must be asked for separately per shipment type.
+    // PICKUP_COMPLETE gets its own search: listed together with SHIPPED and
+    // DELIVERED, Flipkart answers with no shipments at all (seen 2026-12-08).
     for shipment_type in ["NORMAL", "SELF"] {
-        filters.push(json!({
-            "type": "postDispatch",
-            "states": ["SHIPPED", "DELIVERED", "PICKUP_COMPLETE"],
-            "shipmentTypes": [shipment_type],
-            "orderDate": order_date,
-        }));
+        for states in [&["SHIPPED", "DELIVERED"][..], &["PICKUP_COMPLETE"]] {
+            filters.push(json!({
+                "type": "postDispatch",
+                "states": states,
+                "shipmentTypes": [shipment_type],
+                "orderDate": order_date,
+            }));
+        }
     }
     // Cancelled shipments must be asked for separately per kind of cancellation.
     for cancellation in [
@@ -176,6 +301,23 @@ fn searches(from_date: NaiveDate, to_date: NaiveDate) -> Vec<Value> {
         }));
     }
     filters
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn pickup_complete_is_never_mixed_with_other_states() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let filters = searches(day, day);
+        assert_eq!(filters.len(), 8);
+        for filter in filters.iter().filter(|f| f["type"] == "postDispatch") {
+            let states = filter["states"].as_array().unwrap();
+            let pickup = states.iter().any(|s| s == "PICKUP_COMPLETE");
+            assert!(!pickup || states.len() == 1, "{filter}");
+        }
+    }
 }
 
 /// The full address of the next page. Flipkart may send a path or a full URL;
@@ -318,4 +460,46 @@ async fn api_error(
         .or_else(|| body["errors"][0]["message"].as_str())
         .unwrap_or("no message");
     upstream(NAME, format!("{detail} (HTTP {})", status.as_u16()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_details_url_lists_the_ids() {
+        let ids = ["S1".to_string(), "S2".to_string()];
+        assert_eq!(
+            details_url("https://api.flipkart.net", &ids)
+                .unwrap()
+                .as_str(),
+            "https://api.flipkart.net/sellers/v3/shipments/S1,S2"
+        );
+        // Anything odd in an ID is escaped, never a new path.
+        let odd = ["../x?y".to_string()];
+        assert_eq!(
+            details_url("https://api.flipkart.net/", &odd)
+                .unwrap()
+                .as_str(),
+            "https://api.flipkart.net/sellers/v3/shipments/..%2Fx%3Fy"
+        );
+    }
+
+    #[test]
+    fn details_are_attached_to_their_shipments() {
+        let mut shipments = vec![json!({ "shipmentId": "S1" }), json!({ "shipmentId": "S2" })];
+        attach(
+            &mut shipments,
+            vec![
+                json!({ "shipmentId": "S2", "deliveryAddress": { "city": "Chennai" } }),
+                json!({ "shipmentId": "S9" }),
+            ],
+            "details",
+        );
+        assert!(shipments[0].get("details").is_none());
+        assert_eq!(
+            shipments[1]["details"]["deliveryAddress"]["city"],
+            "Chennai"
+        );
+    }
 }

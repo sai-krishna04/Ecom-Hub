@@ -1,0 +1,640 @@
+[
+  {
+    "buyer": {
+      "buyerEmail": "buyer-email@marketplace.amazon.co.uk",
+      "buyerName": "Sarah Thompson"
+    },
+    "createdTime": "2024-12-24T14:20:00Z",
+    "fulfillment": {
+      "deliverByWindow": {
+        "earliestDateTime": "2024-12-26T00:00:00Z",
+        "latestDateTime": "2024-12-28T23:59:59Z"
+      },
+      "fulfilledBy": "MERCHANT",
+      "fulfillmentServiceLevel": "STANDARD",
+      "fulfillmentStatus": "SHIPPED",
+      "shipByWindow": {
+        "earliestDateTime": "2024-12-24T00:00:00Z",
+        "latestDateTime": "2024-12-25T23:59:59Z"
+      }
+    },
+    "lastUpdatedTime": "2024-12-24T18:45:00Z",
+    "orderAliases": [
+      {
+        "aliasId": "UK-CONSUMER-ORDER-2024-002",
+        "aliasType": "SELLER_ORDER_ID"
+      }
+    ],
+    "orderId": "202-7654321-1098765",
+    "orderItems": [
+      {
+        "fulfillment": {
+          "picking": {
+            "substitutionPreference": {
+              "substitutionOptions": [
+                {
+                  "asin": "B08C1W5N88",
+                  "measurement": {
+                    "unit": "COUNT",
+                    "value": 1.0
+                  },
+                  "quantityOrdered": 1,
+                  "sellerSku": "ECHO-DOT-4-UK-WHITE-SINGLE",
+                  "title": "Amazon Echo Dot (4th Generation) | Smart speaker with Alexa | Glacier White"
+                },
+                {
+                  "asin": "B08C1W5N89",
+                  "measurement": {
+                    "unit": "COUNT",
+                    "value": 1.0
+                  },
+                  "quantityOrdered": 1,
+                  "sellerSku": "ECHO-DOT-4-UK-BLUE-SINGLE",
+                  "title": "Amazon Echo Dot (4th Generation) | Smart speaker with Alexa | Twilight Blue"
+                }
+              ],
+              "substitutionType": "CUSTOMER_PREFERENCE"
+            }
+          },
+          "quantityFulfilled": 1,
+          "quantityUnfulfilled": 0
+        },
+        "measurement": {
+          "unit": "COUNT",
+          "value": 1.0
+        },
+        "orderItemId": "20276543210987",
+        "proceeds": {
+          "breakdowns": [
+            {
+              "subtotal": {
+                "amount": "34.99",
+                "currencyCode": "GBP"
+              },
+              "type": "ITEM"
+            }
+          ],
+          "proceedsTotal": {
+            "amount": "34.99",
+            "currencyCode": "GBP"
+          }
+        },
+        "product": {
+          "asin": "B08C1W5N87",
+          "condition": {
+            "conditionNote": "",
+            "conditionSubtype": "NEW",
+            "conditionType": "NEW"
+          },
+          "price": {
+            "unitPrice": {
+              "amount": "34.99",
+              "currencyCode": "GBP"
+            }
+          },
+          "sellerSku": "ECHO-DOT-4-UK-CHARCOAL-SINGLE",
+          "title": "Amazon Echo Dot (4th Generation) | Smart speaker with Alexa | Charcoal"
+        },
+        "quantityOrdered": 1
+      }
+    ],
+    "packages": [
+      {
+        "carrier": "DPD",
+        "createdTime": "2024-12-24T19:00:00Z",
+        "packageItems": [
+          {
+            "orderItemId": "20276543210987",
+            "quantity": 1,
+            "transparencyCodes": [
+              "T98765ZYXWV43210UK"
+            ]
+          }
+        ],
+        "packageReferenceId": "UK-PKG-CONSUMER-2024-002",
+        "packageStatus": {
+          "detailedStatus": "OUT_FOR_DELIVERY",
+          "status": "IN_TRANSIT"
+        },
+        "shipFromAddress": {
+          "addressLine1": "Unit 7, Technology Park",
+          "addressLine2": "Innovation Drive",
+          "addressLine3": "",
+          "city": "Reading",
+          "countryCode": "GB",
+          "districtOrCounty": "Berkshire",
+          "municipality": "",
+          "name": "SmartHome Electronics Warehouse",
+          "postalCode": "RG6 1AZ",
+          "stateOrRegion": "England"
+        },
+        "shipTime": "2024-12-25T14:00:00Z",
+        "shippingService": "DPD Next Day Delivery",
+        "trackingNumber": "15501234567890123456"
+      }
+    ],
+    "proceeds": {
+      "grandTotal": {
+        "amount": "34.99",
+        "currencyCode": "GBP"
+      }
+    },
+    "programs": [
+      "PRIME"
+    ],
+    "recipient": {
+      "deliveryAddress": {
+        "addressLine1": "45 Oak Avenue",
+        "addressLine2": "Flat 2A",
+        "addressLine3": "",
+        "addressType": "RESIDENTIAL",
+        "city": "London",
+        "countryCode": "GB",
+        "districtOrCounty": "Greater London",
+        "municipality": "",
+        "name": "Sarah Thompson",
+        "phone": "+44 20 7946 0958",
+        "postalCode": "SW1A 1AA",
+        "stateOrRegion": "England"
+      }
+    },
+    "salesChannel": {
+      "channelName": "AMAZON",
+      "marketplaceId": "A1F83G8C2ARO7P",
+      "marketplaceName": "Amazon.co.uk"
+    }
+  },
+  {
+    "buyer": {
+      "buyerEmail": "buyer-email@marketplace.amazon.com.br",
+      "buyerName": "Maria Silva Santos"
+    },
+    "createdTime": "2024-12-24T20:30:00Z",
+    "fulfillment": {
+      "deliverByWindow": {
+        "earliestDateTime": "2024-12-28T00:00:00Z",
+        "latestDateTime": "2024-12-31T23:59:59Z"
+      },
+      "fulfilledBy": "MERCHANT",
+      "fulfillmentServiceLevel": "STANDARD",
+      "fulfillmentStatus": "UNSHIPPED",
+      "labelPrintingWindow": {
+        "earliestDateTime": "2024-12-26T17:00:00Z"
+      },
+      "shipByWindow": {
+        "earliestDateTime": "2024-12-26T00:00:00Z",
+        "latestDateTime": "2024-12-27T23:59:59Z"
+      }
+    },
+    "lastUpdatedTime": "2024-12-25T08:15:00Z",
+    "orderAliases": [
+      {
+        "aliasId": "BR-CONSUMER-ORDER-2024-003",
+        "aliasType": "SELLER_ORDER_ID"
+      }
+    ],
+    "orderId": "171-9876543-2109876",
+    "orderItems": [
+      {
+        "fulfillment": {
+          "packing": {
+            "giftOption": {
+              "giftMessage": "Feliz Natal! Espero que goste do seu novo alto-falante inteligente!",
+              "giftWrapLevel": "STANDARD"
+            }
+          },
+          "quantityFulfilled": 0,
+          "quantityUnfulfilled": 1
+        },
+        "orderItemId": "17198765432109",
+        "proceeds": {
+          "breakdowns": [
+            {
+              "subtotal": {
+                "amount": "299.90",
+                "currencyCode": "BRL"
+              },
+              "type": "ITEM"
+            }
+          ],
+          "proceedsTotal": {
+            "amount": "299.90",
+            "currencyCode": "BRL"
+          }
+        },
+        "product": {
+          "asin": "B08N5WRWNW",
+          "condition": {
+            "conditionNote": "",
+            "conditionSubtype": "NEW",
+            "conditionType": "NEW"
+          },
+          "price": {
+            "unitPrice": {
+              "amount": "299.90",
+              "currencyCode": "BRL"
+            }
+          },
+          "sellerSku": "ECHO-DOT-4-BR-PRETO",
+          "title": "Echo Dot (4ª Geração) | Smart Speaker com Alexa | Cor Preta"
+        },
+        "promotion": {
+          "breakdowns": [
+            {
+              "promotionId": "BR-NATAL-2024"
+            }
+          ]
+        },
+        "quantityOrdered": 1
+      }
+    ],
+    "proceeds": {
+      "grandTotal": {
+        "amount": "299.90",
+        "currencyCode": "BRL"
+      }
+    },
+    "programs": [
+      "PRIME"
+    ],
+    "recipient": {
+      "deliveryAddress": {
+        "addressLine1": "Rua das Flores, 123",
+        "addressLine2": "Apartamento 45",
+        "addressLine3": "",
+        "addressType": "RESIDENTIAL",
+        "city": "São Paulo",
+        "countryCode": "BR",
+        "districtOrCounty": "",
+        "extendedFields": {
+          "complement": "Apartamento 45",
+          "neighborhood": "Vila Madalena",
+          "streetName": "Rua das Flores",
+          "streetNumber": "123"
+        },
+        "municipality": "",
+        "name": "Maria Silva Santos",
+        "phone": "+55 11 98765-4321",
+        "postalCode": "01234-567",
+        "stateOrRegion": "SP"
+      }
+    },
+    "salesChannel": {
+      "channelName": "AMAZON",
+      "marketplaceId": "A2Q3Y263D00KWC",
+      "marketplaceName": "Amazon.com.br"
+    }
+  },
+  {
+    "buyer": {
+      "buyerEmail": "buyer-email@marketplace.amazon.com.tr",
+      "buyerName": "Mehmet Yilmaz"
+    },
+    "createdTime": "2025-03-15T10:30:00Z",
+    "fulfillment": {
+      "deliverByWindow": {
+        "earliestDateTime": "2025-03-18T00:00:00Z",
+        "latestDateTime": "2025-03-21T23:59:59Z"
+      },
+      "fulfilledBy": "MERCHANT",
+      "fulfillmentServiceLevel": "STANDARD",
+      "fulfillmentStatus": "SHIPPED",
+      "shipByWindow": {
+        "earliestDateTime": "2025-03-16T00:00:00Z",
+        "latestDateTime": "2025-03-17T23:59:59Z"
+      }
+    },
+    "lastUpdatedTime": "2025-03-15T14:20:00Z",
+    "orderAliases": [
+      {
+        "aliasId": "TR-ORDER-2025-001",
+        "aliasType": "SELLER_ORDER_ID"
+      }
+    ],
+    "orderId": "028-1234567-8901234",
+    "orderItems": [
+      {
+        "fulfillment": {
+          "quantityFulfilled": 2,
+          "quantityUnfulfilled": 0
+        },
+        "orderItemId": "02812345678901",
+        "proceeds": {
+          "breakdowns": [
+            {
+              "subtotal": {
+                "amount": "125.00",
+                "currencyCode": "TRY"
+              },
+              "type": "ITEM"
+            }
+          ],
+          "proceedsTotal": {
+            "amount": "125.00",
+            "currencyCode": "TRY"
+          }
+        },
+        "product": {
+          "asin": "B09V3KXJPB",
+          "condition": {
+            "conditionNote": "",
+            "conditionSubtype": "NEW",
+            "conditionType": "NEW"
+          },
+          "price": {
+            "unitPrice": {
+              "amount": "62.50",
+              "currencyCode": "TRY"
+            }
+          },
+          "sellerSku": "FIRE-HD10-TR-BLK",
+          "title": "Fire HD 10 tablet | 10.1 inch, 1080p Full HD"
+        },
+        "quantityOrdered": 2,
+        "tax": {
+          "taxCalculationBreakdowns": [
+            {
+              "reportingScheme": "IOSS"
+            }
+          ],
+          "taxCollections": [
+            {
+              "model": "MARKETPLACE_FACILITATOR",
+              "responsibleParty": "Amazon Services Europe S.a.r.L."
+            }
+          ]
+        }
+      }
+    ],
+    "proceeds": {
+      "grandTotal": {
+        "amount": "125.00",
+        "currencyCode": "TRY"
+      }
+    },
+    "recipient": {
+      "deliveryAddress": {
+        "addressLine1": "Istiklal Caddesi No:42",
+        "addressLine2": "Kat 3",
+        "addressLine3": "",
+        "addressType": "COMMERCIAL",
+        "city": "Istanbul",
+        "countryCode": "TR",
+        "districtOrCounty": "Beyoglu",
+        "municipality": "",
+        "name": "Mehmet Yilmaz",
+        "postalCode": "34430",
+        "stateOrRegion": "Istanbul"
+      }
+    },
+    "salesChannel": {
+      "channelName": "AMAZON",
+      "marketplaceId": "A33AVAJ2PDY3EV",
+      "marketplaceName": "Amazon.com.tr"
+    },
+    "tax": {
+      "taxInvoicing": {
+        "buyerInvoicePreference": "BUSINESS"
+      },
+      "taxRegistrations": [
+        {
+          "entityType": "BUYER",
+          "legalName": "Test company name",
+          "taxRegistrationAddress": {
+            "addressLine1": "Istiklal Caddesi No:42",
+            "addressLine2": "Kat 3",
+            "city": "Istanbul",
+            "companyName": "Test company name",
+            "countryCode": "TR",
+            "name": "Mehmet Yilmaz",
+            "postalCode": "34430",
+            "stateOrRegion": "Istanbul"
+          },
+          "taxRegistrationAttributes": [
+            {
+              "key": "TAX_OFFICE",
+              "value": "tax office"
+            }
+          ],
+          "taxRegistrationNumber": "TR1234567890",
+          "taxRegistrationType": "BUSINESS"
+        }
+      ]
+    }
+  },
+  {
+    "createdTime": "2025-03-10T14:00:00Z",
+    "fulfillment": {
+      "fulfilledBy": "MERCHANT",
+      "fulfillmentServiceLevel": "STANDARD",
+      "fulfillmentStatus": "UNSHIPPED"
+    },
+    "lastUpdatedTime": "2025-03-10T14:30:00Z",
+    "orderId": "114-9876543-1234567",
+    "orderItems": [
+      {
+        "associatedOrderItems": [
+          {
+            "associationType": "VALUE_ADD_SERVICE",
+            "orderId": "333-1234567-7654321",
+            "orderItemId": "11498765435678"
+          }
+        ],
+        "fulfillment": {
+          "quantityFulfilled": 0,
+          "quantityUnfulfilled": 1
+        },
+        "orderItemId": "11498765431234",
+        "paymentApplication": {
+          "applicants": [
+            {
+              "address": {
+                "addressLine1": "123 Any Street",
+                "addressLine2": "Apt 4B",
+                "city": "Anytown",
+                "countryCode": "US",
+                "postalCode": "98101",
+                "stateOrRegion": "WA"
+              },
+              "email": "jane.doe@example.com",
+              "firstName": "Jane",
+              "lastName": "Doe",
+              "middleName": "Q",
+              "phone": "+15555550100",
+              "type": "PRIMARY"
+            }
+          ],
+          "paymentPreferences": {
+            "annualAllowedUsage": {
+              "unit": "MILES",
+              "value": 10000
+            },
+            "customerAnnualPercentRate": "4.9",
+            "endOfTermValue": {
+              "amount": "4954.20",
+              "currencyCode": "USD"
+            },
+            "excessUsageRate": {
+              "amount": "0.10",
+              "currencyCode": "USD"
+            },
+            "financeAmount": {
+              "amount": "22495.00",
+              "currencyCode": "USD"
+            },
+            "financeDuration": 48,
+            "financingFeeAmount": {
+              "amount": "10.00",
+              "currencyCode": "USD"
+            },
+            "initialPaymentAmount": {
+              "amount": "5000.00",
+              "currencyCode": "USD"
+            },
+            "lenderCode": "BMWFS-US",
+            "monthlyPaymentAmount": {
+              "amount": "412.85",
+              "currencyCode": "USD"
+            },
+            "paymentType": "LEASE",
+            "representativeAnnualPercentRate": "7.4",
+            "totalFinanceCost": {
+              "amount": "2276.00",
+              "currencyCode": "USD"
+            },
+            "totalPayableAmount": {
+              "amount": "24771.00",
+              "currencyCode": "USD"
+            }
+          }
+        },
+        "proceeds": {
+          "breakdowns": [
+            {
+              "subtotal": {
+                "amount": "39.99",
+                "currencyCode": "USD"
+              },
+              "type": "ITEM"
+            },
+            {
+              "subtotal": {
+                "amount": "10.00",
+                "currencyCode": "USD"
+              },
+              "type": "TAX"
+            }
+          ],
+          "proceedsTotal": {
+            "amount": "49.99",
+            "currencyCode": "USD"
+          }
+        },
+        "product": {
+          "asin": "B0BSHF7WHW",
+          "condition": {
+            "conditionNote": "",
+            "conditionSubtype": "NEW",
+            "conditionType": "NEW"
+          },
+          "itemIdentifiers": [
+            {
+              "type": "VIN",
+              "value": "9BWZZZ377VT004251"
+            },
+            {
+              "type": "VRN",
+              "value": "NYC2E19"
+            }
+          ],
+          "price": {
+            "unitPrice": {
+              "amount": "39.99",
+              "currencyCode": "USD"
+            }
+          },
+          "sellerSku": "ECHO-POP-US-BLK",
+          "title": "All-new Echo Pop | Full sound compact smart speaker with Alexa"
+        },
+        "quantityOrdered": 1,
+        "tradeIns": [
+          {
+            "condition": {
+              "usageReadings": [
+                {
+                  "measurement": {
+                    "unit": "MILES",
+                    "value": 34550
+                  },
+                  "type": "ODOMETER"
+                }
+              ]
+            },
+            "product": {
+              "brand": "Volkswagen",
+              "itemIdentifiers": [
+                {
+                  "type": "VIN",
+                  "value": "WVWZZZ3CZWE123456"
+                },
+                {
+                  "type": "VRN",
+                  "value": "LM19 DEF"
+                }
+              ],
+              "modelName": "Golf",
+              "modelVariant": "R-Line",
+              "modelYear": "2019"
+            },
+            "valuation": {
+              "lienholderName": "Barclays Partner Finance",
+              "loanPayoffAmount": {
+                "amount": "3200.00",
+                "currencyCode": "USD"
+              },
+              "valuationAmount": {
+                "amount": "12500.00",
+                "currencyCode": "USD"
+              },
+              "valuationUrl": "https://autos.amazon.com/valuations/rpt/abc123-def456"
+            }
+          }
+        ]
+      }
+    ],
+    "preFulfillment": {
+      "preFulfillmentStatus": "ACKNOWLEDGED"
+    },
+    "proceeds": {
+      "grandTotal": {
+        "amount": "49.99",
+        "currencyCode": "USD"
+      }
+    },
+    "programs": [
+      "IN_STORE_PICK_UP"
+    ],
+    "recipient": {
+      "deliveryAddress": {
+        "addressLine1": "100 Main Street",
+        "addressLine2": "Suite 200",
+        "addressLine3": "",
+        "addressType": "COMMERCIAL",
+        "city": "Seattle",
+        "companyName": "Test Store",
+        "countryCode": "US",
+        "districtOrCounty": "",
+        "municipality": "",
+        "name": "Test Store #1234",
+        "phone": "+1 206 555 0100",
+        "postalCode": "98101",
+        "stateOrRegion": "WA"
+      }
+    },
+    "salesChannel": {
+      "channelName": "AMAZON",
+      "marketplaceId": "ATVPDKIKX0DER",
+      "marketplaceName": "Amazon.com"
+    }
+  }
+]
