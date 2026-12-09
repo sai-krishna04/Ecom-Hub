@@ -350,6 +350,10 @@ pub struct Shipment {
     pub items: Vec<ShipmentItem>,
     /// Where this shipment leaves from.
     pub ship_from: Option<Location>,
+    /// This shipment's own invoice, where each shipment is invoiced
+    /// separately (Flipkart). The order's `invoice` is the first of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invoice: Option<Invoice>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -561,5 +565,45 @@ mod tests {
             ]
         );
         assert_eq!(Location::default().known(), None);
+    }
+}
+
+/// Whether a payment method or gateway name means cash on delivery: "COD",
+/// "Cash on Delivery (COD)", "CashOnDelivery" (Amazon), "Shiprocket COD",
+/// "GoKwik COD", "Pay on Delivery"...
+pub fn is_cash_on_delivery(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let squashed: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "cod")
+        || squashed.contains("cashondelivery")
+        || squashed.contains("payondelivery")
+        || squashed.contains("cashondeliv")
+}
+
+#[cfg(test)]
+mod cod_tests {
+    use super::is_cash_on_delivery;
+
+    #[test]
+    fn cash_on_delivery_in_its_many_names() {
+        for cod in [
+            "COD",
+            "Cash on Delivery (COD)",
+            "CashOnDelivery",
+            "Shiprocket COD",
+            "GoKwik COD",
+            "Pay on Delivery",
+            "cash_on_delivery",
+        ] {
+            assert!(is_cash_on_delivery(cod), "{cod}");
+        }
+        for prepaid in ["Razorpay", "Standard", "PayU", "Cashfree", "codeless pay"] {
+            assert!(!is_cash_on_delivery(prepaid), "{prepaid}");
+        }
     }
 }

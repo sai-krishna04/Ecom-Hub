@@ -65,6 +65,8 @@ pub fn summary(order: &Value) -> Value {
         "total_amount": order["total"],
         "total_tax": total_tax(order),
         "items": items(order),
+        // false: the order has more lines than were fetched (Shopify).
+        "items_complete": order["items_complete"].as_bool().unwrap_or(true),
         "transactions": transactions(order),
     })
 }
@@ -205,7 +207,7 @@ fn transactions(order: &Value) -> Vec<Value> {
     let method_text = method.as_str().map(str::to_lowercase);
     let cod = method_text
         .as_deref()
-        .is_some_and(|m| m == "cod" || m.contains("cash"));
+        .is_some_and(|m| m.contains("cash") || super::order::is_cash_on_delivery(m));
     let state = order["status"].as_str().unwrap_or_default();
     let refunded = list(&order["refunds"]).next().is_some();
     let status = if !order["payment_status"].is_null() {
@@ -300,6 +302,7 @@ mod tests {
         assert_eq!(short["items"][0]["name"], "T-shirt");
         assert_eq!(short["items"][0]["uom"], Value::Null);
         assert_eq!(short["items"][1]["sku"], Value::Null);
+        assert_eq!(short["items_complete"], true);
         assert_eq!(short["transactions"][0]["type"], "sale");
         assert_eq!(short["transactions"][0]["method"], "razorpay");
         assert!(short.get("raw").is_none());

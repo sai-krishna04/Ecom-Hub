@@ -32,13 +32,17 @@
 
 pub mod convert;
 
-use chrono::NaiveDate;
-use reqwest::{StatusCode, Url};
+use chrono::{NaiveDate, Utc};
+use futures_util::{StreamExt, stream};
+use reqwest::{RequestBuilder, StatusCode, Url};
+use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
 use serde_json::{Value, json};
-use sqlx::Row;
 
-use super::{OrderList, OrderLookup, Source, day_end, day_start, not_connected, send, upstream};
-use crate::{crypto, error::ApiError, state::AppState};
+use super::{
+    OrderList, OrderLookup, Source, Tenant, choose, day_end, day_start, expiry_in, http, ist,
+    request_log, send, still_valid, token_lock, upstream,
+};
+use crate::{crypto::Aad, entities::flipkart_cred, error::ApiError, state::AppState};
 
 const NAME: &str = "flipkart";
 
@@ -53,67 +57,88 @@ const MAX_PAGES: usize = 50;
 /// Shipments per details call: Flipkart recommends at most 25.
 const DETAILS_BATCH: usize = 25;
 
+/// Details calls in flight at once, instead of one after another.
+const DETAILS_AT_ONCE: usize = 4;
+
+/// Most calls to the returns API in one request (see `fetch_returns`).
+const RETURN_CALLS: usize = 40;
+
 // ---------------------------------------------------------------------------
 // The two fetches
 // ---------------------------------------------------------------------------
 
 pub async fn orders_by_date_range(
     state: &AppState,
-    user_id: &str,
+    tenant: &Tenant,
     from_date: NaiveDate,
     to_date: NaiveDate,
 ) -> Result<OrderList, ApiError> {
-    let Some(account) = load_account(state, user_id).await? else {
-        return Err(not_connected(NAME));
-    };
-
-    let token = access_token(state, &account).await?;
-    // The Flipkart API address, https://api.flipkart.net (see `config`).
-    let base = &state.config.flipkart_api_url;
+    let mut account = load_account(state, tenant).await?;
+    let mut token = access_token(state, &account).await?;
+    // The Flipkart API address, https://api.flipkart.net (see `config`),
+    // without a trailing slash.
+    let base = state
+        .config
+        .flipkart_api_url
+        .trim_end_matches('/')
+        .to_string();
     let mut list = OrderList {
         orders: Vec::new(),
         source: Source::Live,
         complete: true,
+        seller_id: account.seller_id.clone(),
+        warnings: Vec::new(),
     };
-    for filter in searches(from_date, to_date) {
+    'searches: for filter in searches(from_date, to_date) {
         let mut pages_left = MAX_PAGES;
         // Page addresses already fetched: one seen again ends this search
         // (Flipkart handing back the same page would repeat its shipments).
         let mut seen_pages: Vec<String> = Vec::new();
-        // First page of this search.
-        let mut request = state
-            .http_client
-            .post(format!("{base}/sellers/v3/shipments/filter/"))
-            .bearer_auth(&token)
-            .json(&json!({ "filter": filter, "pagination": { "pageSize": PAGE_SIZE } }));
+        // The first page is a POST of the filter; the next ones GET the
+        // address Flipkart hands back.
+        let body = json!({ "filter": filter, "pagination": { "pageSize": PAGE_SIZE } });
+        let mut next: Option<String> = None;
 
         loop {
             if pages_left == 0 {
                 list.complete = false;
                 break;
             }
+            if http::out_of_time() {
+                list.complete = false;
+                list.warnings
+                    .push("stopped early to answer in time".to_string());
+                break 'searches;
+            }
             pages_left -= 1;
 
-            let (status, body) = send(NAME, request).await?;
+            let build = |token: &str| match &next {
+                None => state
+                    .http_client
+                    .post(format!("{base}/sellers/v3/shipments/filter/"))
+                    .bearer_auth(token)
+                    .json(&body),
+                Some(url) => state.http_client.get(url).bearer_auth(token),
+            };
+            let (status, page) = call(state, &mut account, &mut token, build).await?;
             if status != StatusCode::OK {
-                return Err(api_error(state, &account, status, &body).await);
+                return Err(api_error(status, &page));
             }
-            if let Some(shipments) = body["shipments"].as_array() {
+            if let Some(shipments) = page["shipments"].as_array() {
                 list.orders.extend(shipments.iter().cloned());
             }
 
-            // Following pages: GET the address Flipkart hands back.
-            let next_page = body["nextPageUrl"].as_str().filter(|url| !url.is_empty());
+            let next_page = page["nextPageUrl"].as_str().filter(|url| !url.is_empty());
             match next_page {
-                Some(next_page) if body["hasMore"].as_bool() == Some(true) => {
-                    let url = next_page_url(base, next_page)?;
+                Some(next_page) if page["hasMore"].as_bool() == Some(true) => {
+                    let url = next_page_url(&base, next_page)?;
                     if seen_pages.contains(&url) {
                         tracing::warn!("{NAME}: the same page came back twice; search ended");
                         list.complete = false;
                         break;
                     }
                     seen_pages.push(url.clone());
-                    request = state.http_client.get(url).bearer_auth(&token);
+                    next = Some(url);
                 }
                 _ => break,
             }
@@ -123,8 +148,159 @@ pub async fn orders_by_date_range(
     // A shipment that changed state during the searches (e.g. packed, then
     // cancelled) is in two of them: keep it once, as the later search saw it.
     list.orders = latest_per_shipment(std::mem::take(&mut list.orders));
-    add_details(state, &token, &mut list.orders).await;
+    if !list.orders.is_empty() {
+        // Details and returns are independent: fetched side by side.
+        let (warnings, (returns, failure)) = tokio::join!(
+            add_details(state, &token, &mut list.orders),
+            fetch_returns(state, &token, from_date),
+        );
+        list.warnings.extend(warnings);
+        attach_returns(&mut list.orders, returns);
+        if let Some(err) = failure {
+            tracing::warn!("{NAME}: returns not all read: {err}");
+            list.warnings.push(format!(
+                "returns could not all be read ({err}); some returned items may show as delivered"
+            ));
+        }
+    }
     Ok(list)
+}
+
+/// Send a request with the current token; if Flipkart refuses the token
+/// (401), drop it, get a new one and send once more.
+async fn call(
+    state: &AppState,
+    account: &mut Account,
+    token: &mut String,
+    build: impl Fn(&str) -> RequestBuilder,
+) -> Result<(StatusCode, Value), ApiError> {
+    let (status, body) = send(NAME, build(token)).await?;
+    if status != StatusCode::UNAUTHORIZED || account.renewed {
+        return Ok((status, body));
+    }
+    tracing::warn!("{NAME}: the stored access token was refused; getting a new one");
+    account.renewed = true;
+    clear_token(state, account).await;
+    account.access_token = None;
+    *token = access_token(state, account).await?;
+    send(NAME, build(token)).await
+}
+
+/// Every return (by buyers and by couriers) raised since the range began:
+/// returns come after the order, so they are looked for up to now.
+///
+/// Flipkart's own next-page address for returns fails (HTTP 500,
+/// DEPENDENT_SYSTEM_CALL_FAILED, seen 2026-12-09), so it is not followed: a
+/// window whose answer says `hasMore` is split in half and each half asked
+/// for, until every window fits in one page. If a window still fails, what
+/// was read is kept and the error comes back as the second value.
+async fn fetch_returns(
+    state: &AppState,
+    token: &str,
+    from_date: NaiveDate,
+) -> (Vec<Value>, Option<String>) {
+    let end = Utc::now() - chrono::Duration::minutes(1);
+    let start = day_start(from_date).with_timezone(&Utc);
+    let mut returns: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut calls = 0;
+    for source in ["customer_return", "courier_return"] {
+        let mut windows = vec![(start, end)];
+        while let Some((after, before)) = windows.pop() {
+            if http::out_of_time() {
+                return (returns, Some("no time left".to_string()));
+            }
+            if calls == RETURN_CALLS {
+                return (
+                    returns,
+                    Some(format!("more than {RETURN_CALLS} calls needed")),
+                );
+            }
+            calls += 1;
+            let page = match returns_page(state, token, source, after, before).await {
+                Ok(page) => page,
+                Err(err) => return (returns, Some(err)),
+            };
+            let more = page["hasMore"].as_bool() == Some(true);
+            let span = before - after;
+            if more && span > chrono::Duration::minutes(10) {
+                // Too many for one page: ask for each half instead.
+                let middle = after + span / 2;
+                windows.push((middle, before));
+                windows.push((after, middle));
+                continue;
+            }
+            for item in page["returnItems"].as_array().into_iter().flatten() {
+                let key = item["returnId"]
+                    .as_str()
+                    .map(|id| format!("{id}/{}", item["orderItemId"]))
+                    .unwrap_or_else(|| item.to_string());
+                if seen.insert(key) {
+                    returns.push(item.clone());
+                }
+            }
+            if more {
+                return (
+                    returns,
+                    Some("too many returns in ten minutes to read them all".to_string()),
+                );
+            }
+        }
+    }
+    (returns, None)
+}
+
+/// One page of returns of one kind created in [after, before).
+async fn returns_page(
+    state: &AppState,
+    token: &str,
+    source: &str,
+    after: chrono::DateTime<Utc>,
+    before: chrono::DateTime<Utc>,
+) -> Result<Value, String> {
+    let base = state.config.flipkart_api_url.trim_end_matches('/');
+    let time = |at: chrono::DateTime<Utc>| {
+        at.with_timezone(&ist())
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    };
+    let request = state
+        .http_client
+        .get(format!("{base}/sellers/v2/returns"))
+        .bearer_auth(token)
+        .query(&[
+            ("source", source),
+            ("createdAfter", time(after).as_str()),
+            ("createdBefore", time(before).as_str()),
+        ]);
+    let (status, body) = send(NAME, request).await.map_err(|err| err.parts().1)?;
+    if status != StatusCode::OK {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    Ok(body)
+}
+
+/// Put each return on the shipment holding its order item, under `returns`.
+fn attach_returns(shipments: &mut [Value], returns: Vec<Value>) {
+    for ret in returns {
+        let Some(item_id) = ret["orderItemId"].as_str().map(str::to_string) else {
+            continue;
+        };
+        let holder = shipments.iter_mut().find(|shipment| {
+            shipment["orderItems"].as_array().is_some_and(|lines| {
+                lines
+                    .iter()
+                    .any(|l| l["orderItemId"].as_str() == Some(&item_id))
+            })
+        });
+        if let Some(object) = holder.and_then(Value::as_object_mut) {
+            match object.get_mut("returns") {
+                Some(Value::Array(list)) => list.push(ret),
+                _ => {
+                    object.insert("returns".to_string(), json!([ret]));
+                }
+            }
+        }
+    }
 }
 
 /// One entry per shipment ID, the last one seen, in first-seen order.
@@ -149,22 +325,25 @@ fn latest_per_shipment(shipments: Vec<Value>) -> Vec<Value> {
 
 pub async fn order_by_id(
     state: &AppState,
-    user_id: &str,
+    tenant: &Tenant,
     order_id: &str,
 ) -> Result<OrderLookup, ApiError> {
-    let Some(account) = load_account(state, user_id).await? else {
-        return Err(not_connected(NAME));
+    let mut account = load_account(state, tenant).await?;
+    let mut token = access_token(state, &account).await?;
+    let base = state
+        .config
+        .flipkart_api_url
+        .trim_end_matches('/')
+        .to_string();
+    let build = |token: &str| {
+        state
+            .http_client
+            .get(format!("{base}/sellers/v3/shipments"))
+            .bearer_auth(token)
+            .query(&[("orderIds", order_id)])
     };
 
-    let token = access_token(state, &account).await?;
-    let base = &state.config.flipkart_api_url;
-    let request = state
-        .http_client
-        .get(format!("{base}/sellers/v3/shipments"))
-        .bearer_auth(&token)
-        .query(&[("orderIds", order_id)]);
-
-    let (status, body) = send(NAME, request).await?;
+    let (status, body) = call(state, &mut account, &mut token, build).await?;
     match status {
         StatusCode::OK => {
             let mut shipments = body["shipments"].as_array().cloned().unwrap_or_default();
@@ -172,13 +351,15 @@ pub async fn order_by_id(
             Ok(OrderLookup {
                 order: as_order(order_id, shipments),
                 source: Source::Live,
+                seller_id: account.seller_id,
             })
         }
         StatusCode::NOT_FOUND => Ok(OrderLookup {
             order: None,
             source: Source::Live,
+            seller_id: account.seller_id,
         }),
-        _ => Err(api_error(state, &account, status, &body).await),
+        _ => Err(api_error(status, &body)),
     }
 }
 
@@ -187,31 +368,98 @@ pub async fn order_by_id(
 /// returned: the orders are still worth answering without them. Each batch is
 /// tried on its own, so one failed batch (e.g. invoices of shipments not yet
 /// invoiced) does not leave the other batches without theirs.
-async fn add_details(state: &AppState, token: &str, shipments: &mut [Value]) {
+///
+/// Returns a warning for each part that could not be had, for the answer.
+/// Invoices are asked for only for shipments that can have one (dispatched
+/// or later): a shipment not yet invoiced has none, and asking is no failure.
+async fn add_details(state: &AppState, token: &str, shipments: &mut [Value]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
+    let mut invoiced: Vec<String> = Vec::new();
     for shipment in shipments.iter() {
         if let Some(id) = shipment["shipmentId"].as_str().filter(|id| !id.is_empty())
             && !ids.iter().any(|known| known == id)
         {
             ids.push(id.to_string());
+            if may_have_invoice(shipment) {
+                invoiced.push(id.to_string());
+            }
         }
     }
-    for batch in ids.chunks(DETAILS_BATCH) {
-        match fetch_details(state, token, batch, None).await {
-            Ok(entries) => attach(shipments, entries, "details"),
-            Err(err) => tracing::warn!(
-                "{NAME}: details of {} shipment(s) unavailable, answering without their addresses: {err}",
-                batch.len()
-            ),
-        }
-        match fetch_details(state, token, batch, Some("invoices")).await {
-            Ok(entries) => attach(shipments, entries, "invoice"),
-            Err(err) => tracing::warn!(
-                "{NAME}: invoices of {} shipment(s) unavailable, answering without them: {err}",
-                batch.len()
-            ),
+    let jobs: Vec<DetailsJob> = ids
+        .chunks(DETAILS_BATCH)
+        .map(|batch| DetailsJob {
+            ids: batch.to_vec(),
+            part: None,
+            key: "details",
+        })
+        .chain(invoiced.chunks(DETAILS_BATCH).map(|batch| DetailsJob {
+            ids: batch.to_vec(),
+            part: Some("invoices"),
+            key: "invoice",
+        }))
+        .collect();
+    let results: Vec<DetailsResult> = stream::iter(jobs)
+        .map(|job| run_details_job(state, token, job))
+        .buffer_unordered(DETAILS_AT_ONCE)
+        .collect()
+        .await;
+
+    let mut warnings = Vec::new();
+    for (count, key, result) in results {
+        match result {
+            Ok(entries) => attach(shipments, entries, key),
+            Err(err) => {
+                let what = if key == "details" {
+                    "details (addresses, courier)"
+                } else {
+                    "invoices"
+                };
+                tracing::warn!("{NAME}: {what} of {count} shipment(s) unavailable: {err}");
+                warnings.push(format!(
+                    "{what} of {count} shipment(s) could not be read ({err})"
+                ));
+            }
         }
     }
+    warnings
+}
+
+/// One details call: these shipments, this part (None: the details).
+struct DetailsJob {
+    ids: Vec<String>,
+    part: Option<&'static str>,
+    key: &'static str,
+}
+
+/// Shipments asked about, which part, and what came back.
+type DetailsResult = (usize, &'static str, Result<Vec<Value>, String>);
+
+async fn run_details_job(state: &AppState, token: &str, job: DetailsJob) -> DetailsResult {
+    if http::out_of_time() {
+        return (job.ids.len(), job.key, Err("no time left".to_string()));
+    }
+    let result = fetch_details(state, token, &job.ids, job.part).await;
+    (job.ids.len(), job.key, result)
+}
+
+/// Whether a shipment has reached the point where Flipkart invoices it.
+fn may_have_invoice(shipment: &Value) -> bool {
+    shipment["orderItems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|line| line["status"].as_str())
+        .any(|status| {
+            matches!(
+                status,
+                "READY_TO_DISPATCH"
+                    | "PICKUP_COMPLETE"
+                    | "SHIPPED"
+                    | "DELIVERED"
+                    | "RETURN_REQUESTED"
+                    | "RETURNED"
+            )
+        })
 }
 
 /// The details (`part` None) or another part, e.g. "invoices", of shipments.
@@ -291,8 +539,8 @@ fn as_order(order_id: &str, shipments: Vec<Value>) -> Option<Value> {
 fn searches(from_date: NaiveDate, to_date: NaiveDate) -> Vec<Value> {
     // Flipkart reads these as ISO date-times; the +05:30 offset is explicit.
     let order_date = json!({
-        "from": day_start(from_date).to_rfc3339(),
-        "to": day_end(to_date).to_rfc3339(),
+        "from": day_start(from_date).to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+        "to": day_end(to_date).to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
     });
 
     let mut filters = vec![json!({
@@ -382,45 +630,73 @@ fn next_page_url(base: &str, next_page: &str) -> Result<String, ApiError> {
 /// One row of `flipkart_cred`, with the secrets decrypted.
 struct Account {
     id: String,
+    org_id: String,
+    seller_id: String,
     app_id: String,
     app_secret: String,
     /// The stored access token, if it is still valid for a while.
     access_token: Option<String>,
+    /// A refused token was already replaced once in this request.
+    renewed: bool,
 }
 
-/// The user's active Flipkart account, or `None` if none is connected.
-async fn load_account(state: &AppState, user_id: &str) -> Result<Option<Account>, ApiError> {
-    let row = sqlx::query(
-        "SELECT id, app_id, app_secret_enc,
-                -- Only hand back a token that will not expire mid-request.
-                CASE WHEN access_token_expires_at > now() + interval '5 minutes'
-                     THEN access_token_enc END AS access_token_enc
-           FROM flipkart_cred
-          WHERE user_id = $1 AND is_active",
-    )
-    .bind(user_id)
-    .fetch_optional(&state.db_pool)
-    .await?;
-    let Some(row) = row else { return Ok(None) };
+const TABLE: &str = "flipkart_cred";
 
-    let key = &state.config.credential_key;
-    let access_token = match row.try_get::<Option<Vec<u8>>, _>("access_token_enc")? {
-        Some(stored) => Some(crypto::decrypt(key, &stored)?),
-        None => None,
+/// The organization's Flipkart seller account this request is about.
+async fn load_account(state: &AppState, tenant: &Tenant) -> Result<Account, ApiError> {
+    let rows = flipkart_cred::Entity::find()
+        .filter(flipkart_cred::Column::OrgId.eq(&tenant.org_id))
+        .filter(flipkart_cred::Column::IsActive.eq(true))
+        .all(&state.db)
+        .await?;
+    let row = choose(
+        NAME,
+        rows,
+        |row| row.seller_id.clone(),
+        tenant.seller.as_deref(),
+    )?;
+    request_log::set_seller(&row.seller_id);
+
+    let keys = &state.config.keyring;
+    let aad = |column| Aad::new(&row.org_id, TABLE, &row.id, column);
+    let access_token = match &row.access_token_enc {
+        Some(sealed) if still_valid(row.access_token_expires_at) => {
+            Some(keys.open(sealed, aad("access_token_enc"))?)
+        }
+        _ => None,
     };
-    Ok(Some(Account {
-        id: row.try_get("id")?,
-        app_id: row.try_get("app_id")?,
-        app_secret: crypto::decrypt(key, &row.try_get::<Vec<u8>, _>("app_secret_enc")?)?,
+    Ok(Account {
+        app_secret: keys.open(&row.app_secret_enc, aad("app_secret_enc"))?,
         access_token,
-    }))
+        id: row.id,
+        org_id: row.org_id,
+        seller_id: row.seller_id,
+        app_id: row.app_id,
+        renewed: false,
+    })
 }
 
-/// The stored access token if it is still valid; otherwise a new one from
-/// Flipkart, which is then stored (encrypted) for the next requests.
+/// The stored token while valid, else a new one (stored, sealed). One
+/// request per account fetches it; the others wait and use it.
 async fn access_token(state: &AppState, account: &Account) -> Result<String, ApiError> {
     if let Some(token) = &account.access_token {
         return Ok(token.clone());
+    }
+    let lock = token_lock(&format!("{TABLE}:{}", account.id));
+    let _guard = lock.lock().await;
+    let aad = Aad::new(&account.org_id, TABLE, &account.id, "access_token_enc");
+
+    // Another request may have stored one while this one waited.
+    let row = flipkart_cred::Entity::find_by_id(account.id.clone())
+        .filter(flipkart_cred::Column::OrgId.eq(&account.org_id))
+        .one(&state.db)
+        .await?;
+    if !account.renewed
+        && let Some(row) = row
+        && let Some(sealed) = &row.access_token_enc
+        && still_valid(row.access_token_expires_at)
+    {
+        return state.config.keyring.open(sealed, aad);
     }
 
     let base = &state.config.flipkart_api_url;
@@ -446,47 +722,48 @@ async fn access_token(state: &AppState, account: &Account) -> Result<String, Api
         ));
     };
 
-    // Flipkart says how long the token lasts; trust that over any fixed number.
     let lifetime_seconds = body["expires_in"].as_f64().unwrap_or(3600.0);
-    sqlx::query(
-        "UPDATE flipkart_cred
-            SET access_token_enc = $2,
-                access_token_expires_at = now() + make_interval(secs => $3)
-          WHERE id = $1",
-    )
-    .bind(&account.id)
-    .bind(crypto::encrypt(&state.config.credential_key, token)?)
-    .bind(lifetime_seconds)
-    .execute(&state.db_pool)
-    .await?;
+    flipkart_cred::Entity::update_many()
+        .set(flipkart_cred::ActiveModel {
+            access_token_enc: Set(Some(state.config.keyring.seal(token, aad)?)),
+            access_token_expires_at: Set(Some(expiry_in(lifetime_seconds))),
+            ..Default::default()
+        })
+        .filter(flipkart_cred::Column::Id.eq(&account.id))
+        .filter(flipkart_cred::Column::OrgId.eq(&account.org_id))
+        .exec(&state.db)
+        .await?;
 
     Ok(token.to_string())
 }
 
-/// Turn a failed Flipkart call into our error. If Flipkart rejected the token
-/// (401), the stored token is dropped so the next request fetches a new one.
-async fn api_error(
-    state: &AppState,
-    account: &Account,
-    status: StatusCode,
-    body: &Value,
-) -> ApiError {
-    if status == StatusCode::UNAUTHORIZED {
-        let cleared = sqlx::query(
-            "UPDATE flipkart_cred
-                SET access_token_enc = NULL, access_token_expires_at = NULL
-              WHERE id = $1",
+/// Forget a token Flipkart refused.
+async fn clear_token(state: &AppState, account: &Account) {
+    let cleared = flipkart_cred::Entity::update_many()
+        .col_expr(
+            flipkart_cred::Column::AccessTokenEnc,
+            Expr::value(Option::<Vec<u8>>::None),
         )
-        .bind(&account.id)
-        .execute(&state.db_pool)
+        .col_expr(
+            flipkart_cred::Column::AccessTokenExpiresAt,
+            Expr::value(Option::<chrono::DateTime<Utc>>::None),
+        )
+        .filter(flipkart_cred::Column::Id.eq(&account.id))
+        .filter(flipkart_cred::Column::OrgId.eq(&account.org_id))
+        .exec(&state.db)
         .await;
-        if let Err(err) = cleared {
-            tracing::error!("{NAME}: could not clear the rejected token: {err}");
-        }
-        return upstream(NAME, "the access token was rejected; try again");
+    if let Err(err) = cleared {
+        tracing::error!("{NAME}: could not clear the rejected token: {err}");
     }
+}
 
-    // Flipkart has no single error format; show whichever field is present.
+fn api_error(status: StatusCode, body: &Value) -> ApiError {
+    if status == StatusCode::UNAUTHORIZED {
+        return upstream(
+            NAME,
+            "the access token was refused even after renewing it; check the app's credentials",
+        );
+    }
     let detail = ["message", "error_description", "error", "errorCode"]
         .iter()
         .find_map(|field| body[*field].as_str())

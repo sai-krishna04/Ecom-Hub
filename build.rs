@@ -20,9 +20,12 @@ fn main() {
         if dirty { ".dirty" } else { "" }
     );
     println!("cargo:rustc-env=APP_VERSION={version}");
-    // Restamp when the code, the commit or the staged files change.
+    // Restamp when the code, the commit or the staged files change. Cargo
+    // scans a directory given here recursively; `migrations` is listed so
+    // that `sqlx::migrate!` embeds a new or changed migration.
     for path in [
         "src",
+        "migrations",
         "Cargo.toml",
         "Cargo.lock",
         ".git/HEAD",

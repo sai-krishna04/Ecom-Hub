@@ -1,0 +1,23 @@
+# Local Postgres for development: `./ecom-hub setup` (or `dev`) starts it if
+# DATABASE_URL is not reachable. The password comes from POSTGRES_PASSWORD in
+# .env (setup writes a random one); nothing here is a real credential.
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: oms_user
+      POSTGRES_DB: oms
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - oms-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oms_user -d oms"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  oms-postgres:

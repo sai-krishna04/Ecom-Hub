@@ -33,35 +33,46 @@
 //! the OMS.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, LazyLock, Mutex},
+    collections::{BTreeMap, BTreeSet},
+    fmt,
     time::Duration,
 };
 
 use axum::{
     Form, Router,
-    extract::{Query, State},
+    extract::{RawQuery, State},
     http::header,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::StatusCode;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, QueryFilter, QueryOrder, TransactionTrait, sea_query::Expr,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
 
 use super::{NAME, api_base, reauthorize};
 use crate::{
     config::{AppConfig, ShopifyApp},
-    crypto,
+    crypto::Aad,
+    entities::{organizations, shopify_cred, shopify_oauth_confirm, shopify_oauth_state, users},
     error::ApiError,
-    marketplace::{send_once, upstream},
+    marketplace::{Tenant, expiry_in, request_log, send_once, token_lock, upstream},
     state::AppState,
 };
 
 /// How long a seller has to approve the app after asking to connect.
-const STATE_MINUTES: i32 = 10;
+const STATE_MINUTES: i64 = 10;
+
+/// Who asked to connect a store: the user and their organization.
+pub struct Requester<'a> {
+    pub user_id: &'a str,
+    pub org_id: &'a str,
+}
 
 /// The routes Shopify and the seller's browser call. They carry no API
 /// secret; the hmac and the state protect them instead.
@@ -77,45 +88,37 @@ pub fn router() -> Router<AppState> {
 // Step 1: the address where the seller approves the app
 // ---------------------------------------------------------------------------
 
-/// Remember that `user_id` wants to connect `shop` and return the Shopify
-/// address where the seller approves it.
+/// Remember that this user (for their organization) wants to connect `shop`
+/// and return the Shopify address where the seller approves it.
+///
+/// Whether the store is already connected elsewhere is not checked here (it
+/// would tell any caller which stores use the OMS); it is checked once the
+/// store's owner has approved the app, in `confirm`.
 pub async fn begin(
-    pool: &PgPool,
+    db: &DatabaseConnection,
     config: &AppConfig,
-    user_id: &str,
+    requester: Requester<'_>,
     shop: &str,
 ) -> Result<String, ApiError> {
     let app = app(config)?;
     let shop = normalize_shop(shop)?;
 
-    let taken: Option<String> = sqlx::query_scalar(
-        "SELECT user_id FROM shopify_cred WHERE shop_domain = $1 AND user_id <> $2",
-    )
-    .bind(&shop)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-    if taken.is_some() {
-        return Err(ApiError::BadRequest(format!(
-            "{shop} is already connected to another user"
-        )));
-    }
-
     // 32 random bytes; only the hash is stored, like an API secret.
     let state = random_hex()?;
 
-    sqlx::query("DELETE FROM shopify_oauth_state WHERE expires_at < now()")
-        .execute(pool)
+    shopify_oauth_state::Entity::delete_many()
+        .filter(shopify_oauth_state::Column::ExpiresAt.lt(Utc::now()))
+        .exec(db)
         .await?;
-    sqlx::query(
-        "INSERT INTO shopify_oauth_state (state_hash, user_id, shop_domain, expires_at)
-         VALUES ($1, $2, $3, now() + make_interval(mins => $4))",
-    )
-    .bind(hash(&state))
-    .bind(user_id)
-    .bind(&shop)
-    .bind(STATE_MINUTES)
-    .execute(pool)
+    shopify_oauth_state::ActiveModel {
+        state_hash: Set(hash(&state)),
+        user_id: Set(requester.user_id.to_string()),
+        org_id: Set(requester.org_id.to_string()),
+        shop_domain: Set(shop.clone()),
+        expires_at: Set(Utc::now() + chrono::Duration::minutes(STATE_MINUTES)),
+        ..Default::default()
+    }
+    .insert(db)
     .await?;
 
     authorize_url(app, &authorize_base(config, app, &shop), &state)
@@ -165,8 +168,9 @@ fn authorize_base(config: &AppConfig, app: &ShopifyApp, shop: &str) -> String {
 
 async fn install(
     State(state): State<AppState>,
-    Query(params): Query<BTreeMap<String, String>>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
+    let params = query_params(query.as_deref())?;
     let Some(shop) = params.get("shop") else {
         return Ok(Html("<p>ESSDEE OMS is running.</p>").into_response());
     };
@@ -174,16 +178,21 @@ async fn install(
     verify_hmac(&app.client_secret, &params)?;
     let shop = checked_shop(shop)?;
 
-    // Shopify tells us the store, not which of our users it belongs to. Only
-    // a store already connected to a user is re-authorized from here; a new
-    // store must be started from the OMS, so that a pending request by some
-    // other user can never be completed by the store's owner opening the app.
-    let user_id: Option<String> =
-        sqlx::query_scalar("SELECT user_id FROM shopify_cred WHERE shop_domain = $1")
-            .bind(&shop)
-            .fetch_optional(&state.db_pool)
-            .await?;
-    let Some(user_id) = user_id else {
+    // Shopify tells us the store, not which organization it belongs to. Only
+    // a store already connected (and active, for an active user of an active
+    // organization) is re-authorized from here; a new store must be started
+    // from the OMS, so that a pending request by some other organization can
+    // never be completed by the store's owner opening the app.
+    let connected = shopify_cred::Entity::find()
+        .filter(shopify_cred::Column::ShopDomain.eq(&shop))
+        .filter(shopify_cred::Column::IsActive.eq(true))
+        .one(&state.db)
+        .await?;
+    let requester = match connected {
+        Some(row) => active_member(&state.db, row.user_id.as_deref(), &row.org_id).await?,
+        None => None,
+    };
+    let Some((user_id, org_id)) = requester else {
         return Ok(page(
             StatusCode::OK,
             "Connect from ESSDEE OMS",
@@ -195,8 +204,50 @@ async fn install(
         ));
     };
 
-    let url = begin(&state.db_pool, &state.config, &user_id, &shop).await?;
+    let requester = Requester {
+        user_id: &user_id,
+        org_id: &org_id,
+    };
+    let url = begin(&state.db, &state.config, requester, &shop).await?;
     Ok(Redirect::to(&url).into_response())
+}
+
+/// The user, if they are active and belong to this active organization.
+async fn active_member(
+    db: &DatabaseConnection,
+    user_id: Option<&str>,
+    org_id: &str,
+) -> Result<Option<(String, String)>, ApiError> {
+    let Some(user_id) = user_id else {
+        return Ok(None);
+    };
+    let user = users::Entity::find_by_id(user_id.to_string())
+        .filter(users::Column::OrgId.eq(org_id))
+        .filter(users::Column::IsActive.eq(true))
+        .one(db)
+        .await?;
+    let org = organizations::Entity::find_by_id(org_id.to_string())
+        .filter(organizations::Column::IsActive.eq(true))
+        .one(db)
+        .await?;
+    Ok(user.zip(org).map(|(user, org)| (user.id, org.id)))
+}
+
+/// The query's parameters, refusing a name given twice: the signature covers
+/// one value per name, and a second one must not slip past it.
+fn query_params(query: Option<&str>) -> Result<BTreeMap<String, String>, ApiError> {
+    let mut params = BTreeMap::new();
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if params
+            .insert(name.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return Err(ApiError::Forbidden(
+                "the request was not signed by Shopify".to_string(),
+            ));
+        }
+    }
+    Ok(params)
 }
 
 // ---------------------------------------------------------------------------
@@ -204,12 +255,13 @@ async fn install(
 // ---------------------------------------------------------------------------
 
 /// How long the person has to confirm, once Shopify sent them back.
-const CONFIRM_MINUTES: i32 = 5;
+const CONFIRM_MINUTES: i64 = 5;
 
 async fn callback(
     State(state): State<AppState>,
-    Query(params): Query<BTreeMap<String, String>>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
+    let params = query_params(query.as_deref())?;
     let app = app(&state.config)?;
 
     // 1. The request really comes from Shopify, for a real shop address.
@@ -222,16 +274,15 @@ async fn callback(
 
     // 2. It answers a request we started. The state works once: it is deleted
     //    as it is read.
-    let pending = sqlx::query(
-        "DELETE FROM shopify_oauth_state
-          WHERE state_hash = $1 AND expires_at > now()
-         RETURNING user_id, shop_domain",
-    )
-    .bind(hash(param("state")))
-    .fetch_optional(&state.db_pool)
-    .await?;
-    let user_id: String = match pending {
-        Some(row) if row.try_get::<String, _>("shop_domain")? == shop => row.try_get("user_id")?,
+    let pending = shopify_oauth_state::Entity::delete_many()
+        .filter(shopify_oauth_state::Column::StateHash.eq(hash(param("state"))))
+        .filter(shopify_oauth_state::Column::ExpiresAt.gt(Utc::now()))
+        .exec_with_returning(&state.db)
+        .await?
+        .into_iter()
+        .next();
+    let (user_id, org_id) = match pending {
+        Some(row) if row.shop_domain == shop => (row.user_id, row.org_id),
         _ => {
             tracing::warn!("{NAME}: callback with an unknown, used or expired state");
             return Err(ApiError::Forbidden(
@@ -245,46 +296,58 @@ async fn callback(
     //    store. Whoever created the link may not be the store's owner: without
     //    this step, opening someone else's link would silently hand them the
     //    store's orders.
-    let account = sqlx::query("SELECT name, email FROM users WHERE id = $1")
-        .bind(&user_id)
-        .fetch_one(&state.db_pool)
-        .await?;
+    let Some(account) = users::Entity::find_by_id(user_id.clone())
+        .filter(users::Column::OrgId.eq(&org_id))
+        .filter(users::Column::IsActive.eq(true))
+        .one(&state.db)
+        .await?
+    else {
+        return Err(ApiError::Forbidden(
+            "the OMS account that started this connection is no longer active".to_string(),
+        ));
+    };
+    let org_name = organizations::Entity::find_by_id(org_id.clone())
+        .one(&state.db)
+        .await?
+        .map(|org| org.name)
+        .unwrap_or_default();
     let token = random_hex()?;
-    sqlx::query("DELETE FROM shopify_oauth_confirm WHERE expires_at < now()")
-        .execute(&state.db_pool)
+    let confirm_hash = hash(&token);
+    shopify_oauth_confirm::Entity::delete_many()
+        .filter(shopify_oauth_confirm::Column::ExpiresAt.lt(Utc::now()))
+        .exec(&state.db)
         .await?;
-    sqlx::query(
-        "INSERT INTO shopify_oauth_confirm
-                (confirm_hash, user_id, shop_domain, code_enc, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5))",
-    )
-    .bind(hash(&token))
-    .bind(&user_id)
-    .bind(&shop)
-    .bind(crypto::encrypt(
-        &state.config.credential_key,
-        param("code"),
-    )?)
-    .bind(CONFIRM_MINUTES)
-    .execute(&state.db_pool)
+    let row_id = hex::encode(&confirm_hash);
+    let aad = Aad::new(&org_id, "shopify_oauth_confirm", &row_id, "code_enc");
+    shopify_oauth_confirm::ActiveModel {
+        confirm_hash: Set(confirm_hash),
+        user_id: Set(user_id.clone()),
+        org_id: Set(org_id.clone()),
+        shop_domain: Set(shop.clone()),
+        code_enc: Set(state.config.keyring.seal(param("code"), aad)?),
+        expires_at: Set(Utc::now() + chrono::Duration::minutes(CONFIRM_MINUTES)),
+        ..Default::default()
+    }
+    .insert(&state.db)
     .await?;
 
-    let name: String = account.try_get("name")?;
-    let email: String = account.try_get("email")?;
+    let name = account.name;
+    let email = account.email;
     Ok(page(
         StatusCode::OK,
         "Confirm the connection",
         &format!(
-            "<p>Connect the Shopify store <b>{shop}</b> to this ESSDEE OMS account?</p>\
-             <p><b>{name}</b> &lt;{email}&gt;</p>\
-             <p>That account will be able to read the store's orders. Only continue if \
-             it is yours or you trust it.</p>\
+            "<p>Connect the Shopify store <b>{shop}</b> to this ESSDEE OMS organization?</p>\
+             <p><b>{org}</b><br>asked for by {name} &lt;{email}&gt;</p>\
+             <p>Everyone in that organization will be able to read the store's orders. \
+             Only continue if it is yours or you trust it.</p>\
              <form method=\"post\" action=\"/auth/shopify/confirm\">\
                <input type=\"hidden\" name=\"token\" value=\"{token}\">\
                <button type=\"submit\">Connect</button>\
              </form>\
              <p>Not yours? Close this window; nothing will be connected.</p>",
             shop = escape(&shop),
+            org = escape(&org_name),
             name = escape(&name),
             email = escape(&email),
         ),
@@ -300,41 +363,73 @@ async fn confirm(
     State(state): State<AppState>,
     Form(form): Form<ConfirmForm>,
 ) -> Result<Response, ApiError> {
-    let app = app(&state.config)?;
-    let key = &state.config.credential_key;
-
-    let pending = sqlx::query(
-        "DELETE FROM shopify_oauth_confirm
-          WHERE confirm_hash = $1 AND expires_at > now()
-         RETURNING user_id, shop_domain, code_enc",
-    )
-    .bind(hash(&form.token))
-    .fetch_optional(&state.db_pool)
-    .await?;
+    let pending = shopify_oauth_confirm::Entity::delete_many()
+        .filter(shopify_oauth_confirm::Column::ConfirmHash.eq(hash(&form.token)))
+        .filter(shopify_oauth_confirm::Column::ExpiresAt.gt(Utc::now()))
+        .exec_with_returning(&state.db)
+        .await?
+        .into_iter()
+        .next();
     let Some(pending) = pending else {
         return Err(ApiError::Forbidden(
             "this confirmation is unknown or has expired; start the connection again".to_string(),
         ));
     };
-    let user_id: String = pending.try_get("user_id")?;
-    let shop: String = pending.try_get("shop_domain")?;
-    let code = crypto::decrypt(key, &pending.try_get::<Vec<u8>, _>("code_enc")?)?;
+    // The calls to Shopify below are logged for this organization and user.
+    let tenant = Tenant {
+        org_id: pending.org_id.clone(),
+        user_id: pending.user_id.clone(),
+        seller: Some(pending.shop_domain.clone()),
+    };
+    request_log::scope(&tenant, "shopify_connect", connect_store(&state, pending)).await
+}
+
+/// Trade the approved code for tokens and store them for the organization.
+async fn connect_store(
+    state: &AppState,
+    pending: shopify_oauth_confirm::Model,
+) -> Result<Response, ApiError> {
+    let app = app(&state.config)?;
+    let keys = &state.config.keyring;
+    let (user_id, org_id, shop) = (pending.user_id, pending.org_id, pending.shop_domain);
+    let row_id = hex::encode(&pending.confirm_hash);
+    let code = keys.open(
+        &pending.code_enc,
+        Aad::new(&org_id, "shopify_oauth_confirm", &row_id, "code_enc"),
+    )?;
+
+    // Where the store stands now: connected to this organization, turned off
+    // here by an administrator, or connected to another organization.
+    let existing = shopify_cred::Entity::find()
+        .filter(shopify_cred::Column::ShopDomain.eq(&shop))
+        .order_by_desc(shopify_cred::Column::IsActive)
+        .all(&state.db)
+        .await?;
+    let active = existing.iter().find(|row| row.is_active);
+    if active.is_some_and(|row| row.org_id != org_id) {
+        return Err(ApiError::BadRequest(format!(
+            "{shop} is connected to another organization; it was left as it is"
+        )));
+    }
+    if active.is_none()
+        && existing
+            .iter()
+            .any(|row| row.org_id == org_id && !row.is_active)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "{shop} was turned off on the server for this organization; ask the \
+             administrator to turn it on again (nothing was changed)"
+        )));
+    }
 
     // In mock mode, never replace a real connection with a mock one.
     let mock = state.config.shopify_mock;
-    if mock {
-        let real: Option<bool> =
-            sqlx::query_scalar("SELECT true FROM shopify_cred WHERE user_id = $1 AND NOT is_mock")
-                .bind(&user_id)
-                .fetch_optional(&state.db_pool)
-                .await?;
-        if real.is_some() {
-            return Err(ApiError::BadRequest(
-                "this user already has a real Shopify connection; SHOPIFY_MOCK is on, so it \
-                 was left as it is"
-                    .to_string(),
-            ));
-        }
+    if mock && active.is_some_and(|row| !row.is_mock) {
+        return Err(ApiError::BadRequest(
+            "this store has a real Shopify connection; SHOPIFY_MOCK is on, so it was left \
+             as it is"
+                .to_string(),
+        ));
     }
 
     // Trade the code for tokens.
@@ -362,58 +457,62 @@ async fn confirm(
         ));
     }
 
-    // Store them, encrypted. Connecting again replaces what was stored.
+    // Store them, sealed. Connecting again replaces what was stored.
+    let tx = state.db.begin().await?;
+    let id = match active {
+        Some(row) => row.id.clone(),
+        None => new_id(&tx).await?,
+    };
+    let aad = |column| Aad::new(&org_id, "shopify_cred", &id, column);
     let refresh_token_enc = match &tokens.refresh_token {
-        Some(token) => Some(crypto::encrypt(key, token)?),
+        Some(token) => Some(keys.seal(token, aad("refresh_token_enc"))?),
         None => None,
     };
-    let stored = sqlx::query(
-        "INSERT INTO shopify_cred
-                (user_id, shop_domain, scopes, access_token_enc, access_token_expires_at,
-                 refresh_token_enc, refresh_token_expires_at, is_mock)
-         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5),
-                 $6, now() + make_interval(secs => $7), $8)
-         ON CONFLICT (user_id, marketplace_id) DO UPDATE
-            SET shop_domain = EXCLUDED.shop_domain,
-                scopes = EXCLUDED.scopes,
-                access_token_enc = EXCLUDED.access_token_enc,
-                access_token_expires_at = EXCLUDED.access_token_expires_at,
-                refresh_token_enc = EXCLUDED.refresh_token_enc,
-                refresh_token_expires_at = EXCLUDED.refresh_token_expires_at,
-                client_id = NULL,
-                client_secret_enc = NULL,
-                auth_status = 'authorized',
-                is_mock = EXCLUDED.is_mock,
-                is_active = true",
-    )
-    .bind(&user_id)
-    .bind(&shop)
-    .bind(&tokens.scope)
-    .bind(crypto::encrypt(key, &tokens.access_token)?)
-    // Without a refresh token Shopify issued a token that never expires
-    // (only possible for apps created before December 2026).
-    .bind(tokens.refresh_token.as_ref().and(tokens.expires_in))
-    .bind(refresh_token_enc)
-    .bind(
-        tokens
+    let row = shopify_cred::ActiveModel {
+        id: Set(id.clone()),
+        org_id: Set(org_id.clone()),
+        user_id: Set(Some(user_id.clone())),
+        shop_domain: Set(shop.clone()),
+        scopes: Set(Some(tokens.scope.clone())),
+        access_token_enc: Set(Some(
+            keys.seal(&tokens.access_token, aad("access_token_enc"))?,
+        )),
+        // Without a refresh token Shopify issued a token that never expires
+        // (only possible for apps created before December 2026).
+        access_token_expires_at: Set(tokens
             .refresh_token
             .as_ref()
-            .map(|_| tokens.refresh_token_expires_in.unwrap_or(7776000.0)),
-    )
-    .bind(mock)
-    .execute(&state.db_pool)
-    .await;
+            .and(tokens.expires_in)
+            .map(expiry_in)),
+        refresh_token_enc: Set(refresh_token_enc),
+        refresh_token_expires_at: Set(tokens
+            .refresh_token
+            .as_ref()
+            .map(|_| expiry_in(tokens.refresh_token_expires_in.unwrap_or(7_776_000.0)))),
+        client_id: Set(None),
+        client_secret_enc: Set(None),
+        auth_status: Set("authorized".to_string()),
+        is_mock: Set(mock),
+        is_active: Set(true),
+        ..Default::default()
+    };
+    let stored = if active.is_some() {
+        row.update(&tx).await.map(|_| ())
+    } else {
+        row.insert(&tx).await.map(|_| ())
+    };
     match stored {
-        Ok(_) => {}
-        Err(sqlx::Error::Database(err)) if err.constraint() == Some("shopify_cred_shop_key") => {
+        Ok(()) => tx.commit().await?,
+        // Another organization connected it in the same moment.
+        Err(err) if err.to_string().contains("shopify_cred_active_shop_key") => {
             return Err(ApiError::BadRequest(format!(
-                "{shop} is already connected to another user"
+                "{shop} is connected to another organization; it was left as it is"
             )));
         }
         Err(err) => return Err(err.into()),
     }
 
-    tracing::info!("{NAME}: {shop} connected for {user_id}");
+    tracing::info!("{NAME}: {shop} connected for organization {org_id} by {user_id}");
     Ok(page(
         StatusCode::OK,
         "Connected",
@@ -422,6 +521,19 @@ async fn confirm(
             escape(&shop)
         ),
     ))
+}
+
+/// A new `shopify_cred` ID (s-01, s-02...), taken before the row is written
+/// because its secrets are sealed to it.
+pub async fn new_id(db: &impl ConnectionTrait) -> Result<String, ApiError> {
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            db.get_database_backend(),
+            "SELECT make_id('s', nextval('shopify_cred_id_seq')) AS id",
+        ))
+        .await?
+        .ok_or(ApiError::Internal)?;
+    Ok(row.try_get::<String>("", "id")?)
 }
 
 /// A small HTML page. It may not be shown inside another site's frame, so
@@ -467,67 +579,59 @@ fn escape(text: &str) -> String {
 // Step 4: a new access token from the refresh token
 // ---------------------------------------------------------------------------
 
-/// One lock per store, so that two requests in this process never refresh
-/// the same store at once (each refresh replaces the refresh token). It is
-/// held only in memory: no database connection waits during the call to
-/// Shopify.
-fn refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        LazyLock::new(Default::default);
-    let mut locks = LOCKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(account_id.to_string()).or_default().clone()
-}
-
 /// A valid access token for an OAuth store whose stored one has run out.
 ///
 /// The refresh runs as its own task. Shopify retires the old refresh token
 /// the moment it issues a new one, so the new pair must reach the database
 /// even if the request that asked for it is dropped meanwhile (the browser
-/// disconnected, a timeout): a task is not cancelled with its caller.
-pub async fn refresh(state: &AppState, account_id: &str) -> Result<String, ApiError> {
+/// disconnected, a timeout): a task is not cancelled with its caller. On
+/// shutdown, the server waits for requests in progress, and so for this.
+pub async fn refresh(state: &AppState, org_id: &str, account_id: &str) -> Result<String, ApiError> {
     let task_state = state.clone();
-    let id = account_id.to_string();
-    tokio::spawn(async move { refresh_now(&task_state, &id).await })
+    let (org, id) = (org_id.to_string(), account_id.to_string());
+    tokio::spawn(async move { refresh_now(&task_state, &org, &id).await })
         .await
         .unwrap_or_else(|err| {
             tracing::error!("{NAME}: the token refresh stopped unexpectedly: {err}");
-            Err(upstream(NAME, "could not renew the access token; try again"))
+            Err(upstream(
+                NAME,
+                "could not renew the access token; try again",
+            ))
         })
 }
 
-async fn refresh_now(state: &AppState, account_id: &str) -> Result<String, ApiError> {
+async fn refresh_now(state: &AppState, org_id: &str, account_id: &str) -> Result<String, ApiError> {
     let app = app(&state.config)?;
-    let key = &state.config.credential_key;
+    let keys = &state.config.keyring;
 
-    let lock = refresh_lock(account_id);
+    // One refresh per store at a time in this process: each one replaces the
+    // refresh token. No database connection is held while waiting.
+    let lock = token_lock(&format!("shopify_cred:{account_id}"));
     let _guard = lock.lock().await;
 
-    let row = sqlx::query(
-        "SELECT shop_domain, refresh_token_enc,
-                CASE WHEN access_token_expires_at > now() + interval '5 minutes'
-                     THEN access_token_enc END AS access_token_enc,
-                refresh_token_expires_at > now() AS refresh_valid
-           FROM shopify_cred
-          WHERE id = $1",
-    )
-    .bind(account_id)
-    .fetch_one(&state.db_pool)
-    .await?;
+    let row = shopify_cred::Entity::find_by_id(account_id.to_string())
+        .filter(shopify_cred::Column::OrgId.eq(org_id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(reauthorize)?;
+    let aad = |column| Aad::new(org_id, "shopify_cred", account_id, column);
 
     // Another request refreshed while this one waited for the lock.
-    if let Some(stored) = row.try_get::<Option<Vec<u8>>, _>("access_token_enc")? {
-        return crypto::decrypt(key, &stored);
+    if let Some(stored) = &row.access_token_enc
+        && crate::marketplace::still_valid(row.access_token_expires_at)
+    {
+        return keys.open(stored, aad("access_token_enc"));
     }
 
-    let shop: String = row.try_get("shop_domain")?;
-    let stored_refresh: Option<Vec<u8>> = row.try_get("refresh_token_enc")?;
-    let refresh_valid = row.try_get::<Option<bool>, _>("refresh_valid")? == Some(true);
+    let shop = row.shop_domain.clone();
+    let stored_refresh = row.refresh_token_enc.clone();
+    let refresh_valid = row
+        .refresh_token_expires_at
+        .is_some_and(|at| at > Utc::now());
 
     let rejected = match (&stored_refresh, refresh_valid) {
         (Some(stored), true) => {
-            let refresh_token = crypto::decrypt(key, stored)?;
+            let refresh_token = keys.open(stored, aad("refresh_token_enc"))?;
             let form = [
                 ("client_id", app.client_id.as_str()),
                 ("client_secret", app.client_secret.as_str()),
@@ -537,7 +641,7 @@ async fn refresh_now(state: &AppState, account_id: &str) -> Result<String, ApiEr
             let base = api_base(&state.config, &shop);
             match request_token(&state.http_client, &base, &form).await {
                 Ok(tokens) => {
-                    store_refreshed(state, account_id, stored, &tokens).await?;
+                    store_refreshed(state, org_id, account_id, stored, &tokens).await?;
                     return Ok(tokens.access_token);
                 }
                 // A network failure or a 5xx: the refresh token is still good.
@@ -551,17 +655,26 @@ async fn refresh_now(state: &AppState, account_id: &str) -> Result<String, ApiEr
     tracing::warn!("{NAME}: {shop} must be authorized again: {rejected}");
     // Only if the refresh token is still the one that was refused: another
     // server process may have replaced it meanwhile.
-    sqlx::query(
-        "UPDATE shopify_cred
-            SET auth_status = 'reauthorization_required',
-                access_token_enc = NULL,
-                access_token_expires_at = NULL
-          WHERE id = $1 AND refresh_token_enc IS NOT DISTINCT FROM $2",
-    )
-    .bind(account_id)
-    .bind(&stored_refresh)
-    .execute(&state.db_pool)
-    .await?;
+    let mut update = shopify_cred::Entity::update_many()
+        .col_expr(
+            shopify_cred::Column::AuthStatus,
+            Expr::value("reauthorization_required"),
+        )
+        .col_expr(
+            shopify_cred::Column::AccessTokenEnc,
+            Expr::value(Option::<Vec<u8>>::None),
+        )
+        .col_expr(
+            shopify_cred::Column::AccessTokenExpiresAt,
+            Expr::value(Option::<chrono::DateTime<Utc>>::None),
+        )
+        .filter(shopify_cred::Column::Id.eq(account_id))
+        .filter(shopify_cred::Column::OrgId.eq(org_id));
+    update = match &stored_refresh {
+        Some(stored) => update.filter(shopify_cred::Column::RefreshTokenEnc.eq(stored.clone())),
+        None => update.filter(shopify_cred::Column::RefreshTokenEnc.is_null()),
+    };
+    update.exec(&state.db).await?;
     Err(reauthorize())
 }
 
@@ -569,41 +682,42 @@ async fn refresh_now(state: &AppState, account_id: &str) -> Result<String, ApiEr
 /// so a failure here is logged loudly: the store would need connecting again.
 async fn store_refreshed(
     state: &AppState,
+    org_id: &str,
     account_id: &str,
     old_refresh_enc: &[u8],
     tokens: &TokenSet,
 ) -> Result<(), ApiError> {
-    let key = &state.config.credential_key;
-    let new_refresh_token = match &tokens.refresh_token {
-        Some(token) => Some(crypto::encrypt(key, token)?),
-        None => None,
+    let keys = &state.config.keyring;
+    let aad = |column| Aad::new(org_id, "shopify_cred", account_id, column);
+    let mut update = shopify_cred::ActiveModel {
+        access_token_enc: Set(Some(
+            keys.seal(&tokens.access_token, aad("access_token_enc"))?,
+        )),
+        // Shopify says how long the token lasts; trust that.
+        access_token_expires_at: Set(Some(expiry_in(tokens.expires_in.unwrap_or(3600.0)))),
+        // A successful rotation proves the authorization is live, even if
+        // another process marked it refused in the meantime.
+        auth_status: Set("authorized".to_string()),
+        ..Default::default()
     };
-    let stored = sqlx::query(
-        "UPDATE shopify_cred
-            SET access_token_enc = $2,
-                access_token_expires_at = now() + make_interval(secs => $3),
-                refresh_token_enc = COALESCE($4, refresh_token_enc),
-                refresh_token_expires_at = CASE WHEN $4 IS NULL
-                    THEN refresh_token_expires_at
-                    ELSE now() + make_interval(secs => $5) END,
-                scopes = COALESCE(NULLIF($6, ''), scopes),
-                -- A successful rotation proves the authorization is live, even
-                -- if another process marked it refused in the meantime.
-                auth_status = 'authorized'
-          WHERE id = $1 AND refresh_token_enc = $7",
-    )
-    .bind(account_id)
-    .bind(crypto::encrypt(key, &tokens.access_token)?)
-    // Shopify says how long the token lasts; trust that.
-    .bind(tokens.expires_in.unwrap_or(3600.0))
-    .bind(new_refresh_token)
-    .bind(tokens.refresh_token_expires_in.unwrap_or(7776000.0))
-    .bind(&tokens.scope)
-    .bind(old_refresh_enc)
-    .execute(&state.db_pool)
-    .await;
+    if let Some(token) = &tokens.refresh_token {
+        update.refresh_token_enc = Set(Some(keys.seal(token, aad("refresh_token_enc"))?));
+        update.refresh_token_expires_at = Set(Some(expiry_in(
+            tokens.refresh_token_expires_in.unwrap_or(7_776_000.0),
+        )));
+    }
+    if !tokens.scope.is_empty() {
+        update.scopes = Set(Some(tokens.scope.clone()));
+    }
+    let stored = shopify_cred::Entity::update_many()
+        .set(update)
+        .filter(shopify_cred::Column::Id.eq(account_id))
+        .filter(shopify_cred::Column::OrgId.eq(org_id))
+        .filter(shopify_cred::Column::RefreshTokenEnc.eq(old_refresh_enc.to_vec()))
+        .exec(&state.db)
+        .await;
     match stored {
-        Ok(done) if done.rows_affected() == 0 => {
+        Ok(done) if done.rows_affected == 0 => {
             tracing::warn!("{NAME}: {account_id} was refreshed elsewhere meanwhile");
             Ok(())
         }
@@ -623,7 +737,6 @@ async fn store_refreshed(
 // ---------------------------------------------------------------------------
 
 /// What `POST /admin/oauth/access_token` answers.
-#[derive(Debug)]
 pub struct TokenSet {
     pub access_token: String,
     /// Comma-separated scopes the store granted.
@@ -632,6 +745,22 @@ pub struct TokenSet {
     pub expires_in: Option<f64>,
     pub refresh_token: Option<String>,
     pub refresh_token_expires_in: Option<f64>,
+}
+
+// Never prints a token.
+impl fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("access_token", &"[redacted]")
+            .field("scope", &self.scope)
+            .field("expires_in", &self.expires_in)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("refresh_token_expires_in", &self.refresh_token_expires_in)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -699,11 +828,17 @@ pub fn sign(client_secret: &str, params: &BTreeMap<String, String>) -> String {
 }
 
 fn mac(client_secret: &str, params: &BTreeMap<String, String>) -> Hmac<Sha256> {
-    // A BTreeMap is already sorted by key.
+    // A BTreeMap is already sorted by key. As Shopify specifies, % and & are
+    // escaped in names and values, and = in names, so that no value can
+    // pose as a separator and shift what was signed.
+    let escape = |text: &str, name: bool| {
+        let text = text.replace('%', "%25").replace('&', "%26");
+        if name { text.replace('=', "%3D") } else { text }
+    };
     let message = params
         .iter()
         .filter(|(name, _)| name.as_str() != "hmac")
-        .map(|(name, value)| format!("{name}={value}"))
+        .map(|(name, value)| format!("{}={}", escape(name, true), escape(value, false)))
         .collect::<Vec<_>>()
         .join("&");
     let mut mac = Hmac::<Sha256>::new_from_slice(client_secret.as_bytes())

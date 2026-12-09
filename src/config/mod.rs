@@ -1,4 +1,6 @@
-use std::env;
+use std::{env, time::Duration};
+
+use crate::crypto::Keyring;
 
 /// Settings read once at startup from environment variables (or a .env file).
 pub struct AppConfig {
@@ -7,8 +9,9 @@ pub struct AppConfig {
     pub server_host: String,
     pub server_port: u16,
     pub database_url: String,
-    /// Key that encrypts marketplace credentials before they are stored.
-    pub credential_key: [u8; 32],
+    /// Keys that encrypt marketplace credentials before they are stored:
+    /// CREDENTIAL_KEY seals, CREDENTIAL_KEYS_PREVIOUS only open (rotation).
+    pub keyring: Keyring,
     /// Where each marketplace's API lives. The defaults are the real
     /// services; the environment variables exist so tests can point the app
     /// at a stand-in server.
@@ -29,6 +32,17 @@ pub struct AppConfig {
     pub marketplace_log_days: u32,
     /// Database connections the server may hold at once (DATABASE_MAX_CONNECTIONS).
     pub database_max_connections: u32,
+    /// Longest a single database statement may run (DATABASE_STATEMENT_TIMEOUT_SECONDS).
+    pub database_statement_timeout: Duration,
+    /// How long one API request may spend fetching from a marketplace
+    /// (REQUEST_DEADLINE_SECONDS). When it runs out, what was fetched so far
+    /// is answered with `complete: false`, before the caller gives up.
+    pub request_deadline: Duration,
+    /// Requests the server works on at once (MAX_CONCURRENT_REQUESTS); more
+    /// wait their turn.
+    pub max_concurrent_requests: usize,
+    /// Requests one caller may make per minute (RATE_LIMIT_PER_MINUTE).
+    pub rate_limit_per_minute: u32,
 }
 
 /// The Shopify app's own credentials and addresses, from the Shopify Dev
@@ -65,20 +79,36 @@ impl AppConfig {
         if self.amazon_sandbox {
             problems.push("AMAZON_SANDBOX is on (Amazon would answer with test orders)");
         }
-        if self.credential_key.iter().all(|byte| *byte == 0) {
+        if self.keyring.is_placeholder() {
             problems.push("CREDENTIAL_KEY is all zeros; create one with: openssl rand -hex 32");
+        }
+        let stand_ins = [
+            &self.amazon_api_url,
+            &self.shopify_api_url,
+            &Some(self.flipkart_api_url.clone()),
+            &Some(self.amazon_token_url.clone()),
+        ];
+        if stand_ins
+            .iter()
+            .filter_map(|url| url.as_deref())
+            .any(|url| !url.starts_with("https://"))
+        {
+            problems.push("a marketplace API URL is not https:// (a test stand-in?)");
         }
         problems
     }
 
-    /// Build the config from environment variables, falling back to development defaults.
-    pub fn from_env() -> Self {
-        let server_port = env::var("APP_PORT")
-            .unwrap_or_else(|_| "3000".to_string())
-            .parse::<u16>()
-            .expect("APP_PORT must be a number between 0 and 65535");
-
-        let server_host = env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    /// Build the config from environment variables, falling back to
+    /// development defaults. A missing or malformed required value is an
+    /// error naming the variable, not a crash.
+    pub fn from_env() -> Result<Self, String> {
+        let server_port = match optional("APP_PORT") {
+            None => 3000,
+            Some(port) => port
+                .parse::<u16>()
+                .map_err(|_| "APP_PORT must be a number between 0 and 65535".to_string())?,
+        };
+        let server_host = optional("APP_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
         let shopify_mock = flag("SHOPIFY_MOCK");
         // This server's own address, as seen from this machine.
         let local_url = match server_host.as_str() {
@@ -86,18 +116,18 @@ impl AppConfig {
             host => format!("http://{host}:{server_port}"),
         };
 
-        Self {
-            app_name: env::var("APP_NAME").unwrap_or_else(|_| "Marketplace Middleware".to_string()),
-            environment: env::var("APP_ENV").unwrap_or_else(|_| "development".to_string()),
+        Ok(Self {
+            app_name: optional("APP_NAME").unwrap_or_else(|| "Marketplace Middleware".to_string()),
+            environment: optional("APP_ENV").unwrap_or_else(|| "development".to_string()),
             server_host,
             server_port,
             // Required, no default: it contains the database password.
-            database_url: env::var("DATABASE_URL")
-                .expect("DATABASE_URL must be set (see .env.example)"),
-            credential_key: credential_key(),
+            database_url: optional("DATABASE_URL")
+                .ok_or("DATABASE_URL must be set (see .env.example)")?,
+            keyring: keyring()?,
             amazon_sandbox: flag("AMAZON_SANDBOX"),
-            amazon_token_url: env::var("AMAZON_TOKEN_URL")
-                .unwrap_or_else(|_| "https://api.amazon.com/auth/o2/token".to_string()),
+            amazon_token_url: optional_url("AMAZON_TOKEN_URL")
+                .unwrap_or_else(|| "https://api.amazon.com/auth/o2/token".to_string()),
             // Unset: the host is chosen by the seller's region.
             amazon_api_url: optional_url("AMAZON_API_URL"),
             flipkart_api_url: optional_url("FLIPKART_API_URL")
@@ -106,24 +136,36 @@ impl AppConfig {
             shopify_api_url: optional_url("SHOPIFY_API_URL"),
             shopify_app: shopify_app(shopify_mock, &local_url),
             shopify_mock,
-            marketplace_log_days: match optional("MARKETPLACE_LOG_DAYS") {
-                None => 30,
-                Some(days) => days
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|days| *days <= 3650)
-                    .expect("MARKETPLACE_LOG_DAYS must be a whole number of days, 0 to 3650 (0 = off)"),
-            },
-            database_max_connections: match optional("DATABASE_MAX_CONNECTIONS") {
-                None => 20,
-                Some(count) => count
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|count| (1..=500).contains(count))
-                    .expect("DATABASE_MAX_CONNECTIONS must be a number from 1 to 500"),
-            },
+            marketplace_log_days: number("MARKETPLACE_LOG_DAYS", 30, 0..=3650)?,
+            database_max_connections: number("DATABASE_MAX_CONNECTIONS", 20, 1..=500)?,
+            database_statement_timeout: Duration::from_secs(
+                number("DATABASE_STATEMENT_TIMEOUT_SECONDS", 15, 1..=3600)?.into(),
+            ),
+            request_deadline: Duration::from_secs(
+                number("REQUEST_DEADLINE_SECONDS", 25, 5..=600)?.into(),
+            ),
+            max_concurrent_requests: number("MAX_CONCURRENT_REQUESTS", 64, 1..=10_000)? as usize,
+            rate_limit_per_minute: number("RATE_LIMIT_PER_MINUTE", 120, 1..=100_000)?,
             shopify_mock_url: shopify_mock.then(|| format!("{local_url}/mock/shopify")),
-        }
+        })
+    }
+}
+
+/// A whole number from the environment, within `range`; `default` if unset.
+fn number(name: &str, default: u32, range: std::ops::RangeInclusive<u32>) -> Result<u32, String> {
+    match optional(name) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| range.contains(value))
+            .ok_or_else(|| {
+                format!(
+                    "{name} must be a whole number from {} to {}",
+                    range.start(),
+                    range.end()
+                )
+            }),
     }
 }
 
@@ -169,15 +211,31 @@ fn optional(name: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-/// CREDENTIAL_KEY: 32 random bytes written as 64 hex characters.
-/// Losing it makes every stored marketplace credential unreadable.
-fn credential_key() -> [u8; 32] {
-    let hex_key = env::var("CREDENTIAL_KEY")
-        .expect("CREDENTIAL_KEY must be set; create one with: openssl rand -hex 32");
-    let bytes = hex::decode(hex_key.trim()).expect("CREDENTIAL_KEY must be hex characters");
-    bytes
-        .try_into()
-        .expect("CREDENTIAL_KEY must be exactly 64 hex characters (32 bytes)")
+/// CREDENTIAL_KEY: 32 random bytes written as 64 hex characters, and
+/// CREDENTIAL_KEYS_PREVIOUS: earlier keys, comma-separated, while rotating.
+/// Losing the key makes every stored marketplace credential unreadable.
+fn keyring() -> Result<Keyring, String> {
+    let current = optional("CREDENTIAL_KEY")
+        .ok_or("CREDENTIAL_KEY must be set; create one with: openssl rand -hex 32")?;
+    let current = parse_key("CREDENTIAL_KEY", &current)?;
+    let previous = optional("CREDENTIAL_KEYS_PREVIOUS")
+        .map(|keys| {
+            keys.split(',')
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(|key| parse_key("CREDENTIAL_KEYS_PREVIOUS", key))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Keyring::new(current, previous))
+}
+
+fn parse_key(name: &str, hex_key: &str) -> Result<[u8; 32], String> {
+    hex::decode(hex_key)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| format!("{name} must be exactly 64 hex characters (32 bytes)"))
 }
 
 /// A URL from the environment, without a trailing slash; `None` if unset.
@@ -185,4 +243,22 @@ fn optional_url(name: &str) -> Option<String> {
     let value = env::var(name).ok()?;
     let value = value.trim().trim_end_matches('/');
     (!value.is_empty()).then(|| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_must_be_64_hex_characters() {
+        assert!(parse_key("K", &"ab".repeat(32)).is_ok());
+        assert!(parse_key("K", "abc").unwrap_err().contains("64 hex"));
+        assert!(parse_key("K", &"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn numbers_are_checked_against_their_range() {
+        // Not set: the default.
+        assert_eq!(number("ECOM_HUB_TEST_UNSET_NUMBER", 7, 1..=9), Ok(7));
+    }
 }

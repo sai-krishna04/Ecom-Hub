@@ -19,16 +19,28 @@ reqwest = { version = "0.13.5", features = ["json", "form", "query"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres"] }
+# Typed entities over the same sqlx pool (SeaORM 2 uses sqlx 0.9).
+sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "macros", "with-chrono", "with-json", "postgres-array"] }
+# `migrate`: the versioned SQL files in migrations/, embedded at build time.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "json", "migrate", "macros"] }
 subtle = "2.6.1"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+tower-http = { version = "0.6", features = ["timeout", "request-id", "trace", "propagate-header", "limit"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = "0.1.44"
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+httpdate = "1"
 url = "2.5.9"
 
 # The build that is deployed: optimised, one codegen unit and thin LTO for a
-# smaller, faster binary; debug symbols stripped. A panic still unwinds, so
-# one failing request does not stop the server.
+# smaller, faster binary; debug symbols stripped.
+#
+# panic stays "unwind" (the review suggests "abort"): with abort, one panic
+# in one request would kill the whole process, dropping every request in
+# flight, including a Shopify token refresh between Shopify rotating the
+# token and the database storing it (the very loss C5 is about). With
+# unwind, tokio confines a panic to the task it happened in.
 [profile.release]
 opt-level = 3
 lto = "thin"

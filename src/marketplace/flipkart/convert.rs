@@ -82,7 +82,7 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
         }
         lines.push(line);
     }
-    let statuses = distinct(lines.iter().filter_map(|line| text(&line["status"])));
+    let statuses = distinct(lines.iter().filter_map(|line| line_status(line, shipments)));
     let status = order_status(&statuses);
     // Money counts the lines still part of the order: a cancelled line of a
     // partly cancelled order is not paid for. A wholly cancelled order keeps
@@ -153,11 +153,15 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
         discount: sum(counted.iter().map(|line| promotion(line))),
         shipping: price("shippingCharge"),
         total: price("totalPrice"),
-        invoice: invoices.first().map(|invoice| Invoice {
-            number: text(&invoice["InvoiceNumber"]).or_else(|| text(&invoice["invoiceNumber"])),
-            date: utc(&invoice["invoiceDate"]),
-        }),
-        items: lines.iter().map(|line| item(line, &invoices)).collect(),
+        invoice: invoices.first().map(|invoice| invoice_of(invoice)),
+        items: lines
+            .iter()
+            .map(|line| {
+                let mut item = item(line, &invoices);
+                item.status = line_status(line, shipments);
+                item
+            })
+            .collect(),
         items_complete: true,
         fulfillment: Fulfillment {
             channel: Some("Flipkart".to_string()),
@@ -174,23 +178,21 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
                 tracking_number: courier(shipment, "trackingId"),
                 status: {
                     let statuses = distinct(
-                        shipment["orderItems"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|line| text(&line["status"])),
+                        own_lines(shipment, order_id).filter_map(|line| text(&line["status"])),
                     );
                     (!statuses.is_empty()).then(|| statuses.join(", "))
                 },
-                items: shipment["orderItems"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                // Only this order's items: a shipment shared with another
+                // order does not list that order's items here.
+                items: own_lines(shipment, order_id)
                     .map(|line| ShipmentItem {
                         item_id: text(&line["orderItemId"]),
                         quantity: line["quantity"].as_i64(),
                     })
                     .collect(),
+                invoice: Some(&shipment["invoice"])
+                    .filter(|invoice| invoice.is_object())
+                    .map(invoice_of),
                 ship_from: location(shipment),
                 ..Shipment::default()
             })
@@ -205,6 +207,48 @@ fn order(order_id: &str, shipments: &[Value]) -> CommonOrder {
             .collect(),
         raw: json!({ "orderId": order_id, "shipments": shipments }),
         ..CommonOrder::default()
+    }
+}
+
+/// The lines of a shipment that belong to this order.
+fn own_lines<'a>(shipment: &'a Value, order_id: &'a str) -> impl Iterator<Item = &'a Value> {
+    shipment["orderItems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(move |line| text(&line["orderId"]).is_none_or(|id| id == order_id))
+}
+
+fn invoice_of(invoice: &Value) -> Invoice {
+    Invoice {
+        number: text(&invoice["InvoiceNumber"]).or_else(|| text(&invoice["invoiceNumber"])),
+        date: utc(&invoice["invoiceDate"]),
+    }
+}
+
+/// A line's status, with what the returns API says on top: a completed
+/// return makes a delivered line RETURNED, one still open RETURN_REQUESTED.
+/// (The shipment searches do not show returns.) A cancelled return, or a
+/// cancelled line, changes nothing.
+fn line_status(line: &Value, shipments: &[Value]) -> Option<String> {
+    let status = text(&line["status"]);
+    if status.as_deref() == Some("CANCELLED") {
+        return status;
+    }
+    let id = text(&line["orderItemId"]);
+    let returns: Vec<String> = shipments
+        .iter()
+        .flat_map(|shipment| shipment["returns"].as_array().into_iter().flatten())
+        .filter(|ret| id.is_some() && text(&ret["orderItemId"]) == id)
+        .filter_map(|ret| text(&ret["status"]).map(|s| s.to_uppercase()))
+        .filter(|s| !s.contains("CANCEL"))
+        .collect();
+    if returns.iter().any(|s| s.contains("COMPLETE")) {
+        Some("RETURNED".to_string())
+    } else if !returns.is_empty() {
+        Some("RETURN_REQUESTED".to_string())
+    } else {
+        status
     }
 }
 
@@ -635,5 +679,52 @@ mod tests {
         assert_eq!(order.status, Status::Fulfilled);
         assert_eq!(order.items.len(), 2);
         assert_eq!(order.total.as_deref(), Some("100.00"));
+    }
+
+    #[test]
+    fn returns_mark_their_lines() {
+        let mut delivered = shipment("S1", "OD1", "DELIVERED", 100.0);
+        let line_id = delivered["orderItems"][0]["orderItemId"].clone();
+        delivered["returns"] = json!([{ "orderItemId": line_id, "status": "COMPLETED" }]);
+        let order = &to_common(&[delivered.clone()])[0];
+        assert_eq!(order.status, Status::Returned);
+        assert_eq!(order.items[0].status.as_deref(), Some("RETURNED"));
+
+        delivered["returns"] = json!([{ "orderItemId": line_id, "status": "CREATED" }]);
+        let order = &to_common(&[delivered.clone()])[0];
+        assert_eq!(order.status, Status::Fulfilled);
+        assert_eq!(order.items[0].status.as_deref(), Some("RETURN_REQUESTED"));
+
+        // A cancelled return changes nothing.
+        delivered["returns"] = json!([{ "orderItemId": line_id, "status": "CANCELLED" }]);
+        assert_eq!(
+            to_common(&[delivered])[0].items[0].status.as_deref(),
+            Some("DELIVERED")
+        );
+    }
+
+    #[test]
+    fn a_shared_shipment_lists_only_the_orders_own_items_and_every_invoice() {
+        let mut first = shipment("S1", "OD1", "DELIVERED", 100.0);
+        let other = shipment("S1", "OD2", "DELIVERED", 50.0);
+        let mut lines = first["orderItems"].as_array().unwrap().clone();
+        lines.extend(other["orderItems"].as_array().unwrap().iter().cloned());
+        first["orderItems"] = json!(lines);
+        first["invoice"] = json!({ "invoiceNumber": "INV-1" });
+        let mut second = shipment("S2", "OD1", "DELIVERED", 20.0);
+        second["invoice"] = json!({ "invoiceNumber": "INV-2" });
+
+        let orders = to_common(&[first, second]);
+        let od1 = orders.iter().find(|o| o.order_id == "OD1").unwrap();
+        assert_eq!(od1.shipments[0].items.len(), 1);
+        let numbers: Vec<_> = od1
+            .shipments
+            .iter()
+            .map(|s| s.invoice.as_ref().and_then(|i| i.number.clone()))
+            .collect();
+        assert_eq!(
+            numbers,
+            [Some("INV-1".to_string()), Some("INV-2".to_string())]
+        );
     }
 }

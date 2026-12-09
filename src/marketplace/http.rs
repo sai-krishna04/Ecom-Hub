@@ -12,11 +12,19 @@
 //! ```
 //!
 //! Every attempt together stays within a time budget, so a caller such as
-//! Frappe (which waits 30 s by default) gets an answer in time. When the
+//! Frappe (which waits 30 s by default) gets an answer in time. The budget
+//! is also cut short by the API request's deadline (`with_deadline`), which
+//! the paging loops check to stop early and answer what they have. When the
 //! retries run out, the answer is a plain message ("Amazon is busy ...")
 //! instead of the raw status.
+//!
+//! Waits between attempts carry a little randomness (jitter), so many
+//! requests that failed together do not all come back at the same instant.
 
-use std::time::{Duration, Instant};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use reqwest::{RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
 use serde_json::Value;
@@ -60,6 +68,30 @@ pub const ONCE: Retry = Retry {
     responses: false,
 };
 
+tokio::task_local! {
+    /// When the API request being served must be answered.
+    static DEADLINE: Instant;
+}
+
+/// Run `work` with a deadline: requests sent inside it stop retrying, and
+/// paging loops stop fetching (see `out_of_time`), in time to answer.
+pub async fn with_deadline<F: Future>(deadline: Instant, work: F) -> F::Output {
+    DEADLINE.scope(deadline, work).await
+}
+
+/// Time left before the deadline; `None` when there is no deadline (a
+/// terminal command).
+pub fn time_left() -> Option<Duration> {
+    DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(Instant::now()))
+        .ok()
+}
+
+/// Too little time left for another page: stop and answer what was fetched.
+pub fn out_of_time() -> bool {
+    time_left().is_some_and(|left| left < Duration::from_secs(3))
+}
+
 /// The HTTP client every marketplace call goes through.
 ///
 /// - A connection that is not open within 5 seconds is given up (and the
@@ -70,9 +102,11 @@ pub const ONCE: Retry = Retry {
 /// - Redirects are never followed: reqwest would carry headers such as
 ///   `x-amz-access-token` or `X-Shopify-Access-Token` to the new address.
 ///   No marketplace API we call redirects.
-pub fn client() -> reqwest::Result<reqwest::Client> {
+/// - In production (`https_only`), nothing is ever sent over plain http.
+pub fn client(https_only: bool) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .https_only(https_only)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(30))
@@ -114,6 +148,8 @@ pub async fn send_with(
     let sent = request_log::Sent::of(&request);
 
     let start = Instant::now();
+    // The retry budget, shortened by the request's deadline.
+    let budget = time_left().map_or(retry.budget, |left| retry.budget.min(left));
     let mut attempt = 1;
     let mut original = Some(request);
     loop {
@@ -126,18 +162,17 @@ pub async fn send_with(
             }
             None => (request, false),
         };
-        if retry.responses {
-            let left = retry.budget.saturating_sub(start.elapsed());
-            let limit = this.timeout().copied().unwrap_or(retry.attempt_timeout);
-            *this.timeout_mut() = Some(limit.min(retry.attempt_timeout).min(left));
-        }
+        // No attempt runs past the budget, whichever kind of request.
+        let left = budget.saturating_sub(start.elapsed());
+        let limit = this.timeout().copied().unwrap_or(retry.attempt_timeout);
+        *this.timeout_mut() = Some(limit.min(retry.attempt_timeout).min(left));
         let more = can_repeat && attempt < retry.attempts;
-        let wait = backoff(retry, attempt);
+        let wait = jitter(backoff(retry, attempt));
         let fits = |wait: Duration| {
             start
                 .elapsed()
                 .checked_add(wait)
-                .is_some_and(|total| total < retry.budget)
+                .is_some_and(|total| total < budget)
         };
         let sent_at = Instant::now();
 
@@ -195,6 +230,19 @@ pub async fn send_with(
                             )),
                         )
                         .await;
+                        // The answer stalled halfway: a read can be asked again.
+                        if retry.responses && err.is_timeout() && more && fits(wait) {
+                            warn(
+                                marketplace,
+                                "the answer stalled",
+                                wait,
+                                attempt,
+                                retry.attempts,
+                            );
+                            tokio::time::sleep(wait).await;
+                            attempt += 1;
+                            continue;
+                        }
                         tracing::error!("{marketplace}: reading the response failed: {err}");
                         return Err(upstream(
                             marketplace,
@@ -268,15 +316,37 @@ fn backoff(retry: Retry, attempt: u32) -> Duration {
         .unwrap_or(Duration::MAX)
 }
 
+/// Up to a quarter more than `wait`, at random.
+fn jitter(wait: Duration) -> Duration {
+    let mut byte = [0u8; 1];
+    let _ = getrandom::fill(&mut byte);
+    let extra = wait
+        .checked_mul(u32::from(byte[0]))
+        .unwrap_or(Duration::MAX)
+        / (255 * 4);
+    wait.saturating_add(extra)
+}
+
 /// The longest `Retry-After` taken as asked; anything longer counts as this
 /// (and is far past any retry budget, so the call gives up with a message).
 const MAX_RETRY_AFTER: f64 = 24.0 * 3600.0;
 
-/// `Retry-After` in seconds, if the marketplace sent one. (The HTTP-date
-/// form is rare from APIs and is ignored.)
+/// `Retry-After`, if the marketplace sent one: seconds ("30") or an HTTP
+/// date ("Wed, 09 Dec 2026 10:00:00 GMT").
 fn retry_after(response: &Response) -> Option<Duration> {
     let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
-    let seconds: f64 = value.trim().parse().ok()?;
+    retry_after_value(value, std::time::SystemTime::now())
+}
+
+fn retry_after_value(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    let seconds: f64 = match value.parse() {
+        Ok(seconds) => seconds,
+        Err(_) => {
+            let at = httpdate::parse_http_date(value).ok()?;
+            at.duration_since(now).unwrap_or_default().as_secs_f64()
+        }
+    };
     // A huge or odd value must not crash the server (Duration::from_secs_f64
     // panics past its range), so it is capped first.
     (seconds.is_finite() && seconds >= 0.0)
@@ -410,7 +480,12 @@ mod tests {
         assert!(format!("{err:?}").contains("try again in about 120 seconds"));
 
         // An absurd Retry-After is not a crash.
-        let (url, _) = flaky(StatusCode::TOO_MANY_REQUESTS, 10, &[("retry-after", "1e300")]).await;
+        let (url, _) = flaky(
+            StatusCode::TOO_MANY_REQUESTS,
+            10,
+            &[("retry-after", "1e300")],
+        )
+        .await;
         let request = reqwest::Client::new().get(&url);
         let err = send_with("test", request, FAST).await.unwrap_err();
         assert!(format!("{err:?}").contains("too many requests"));
@@ -466,5 +541,50 @@ mod tests {
         let request = reqwest::Client::new().get(format!("http://{addr}/"));
         let err = send_with("test", request, FAST).await.unwrap_err();
         assert!(format!("{err:?}").contains("did not answer in time"));
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn retry_after_takes_seconds_or_a_date() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(retry_after_value("30", now), Some(Duration::from_secs(30)));
+        let later = httpdate::fmt_http_date(now + Duration::from_secs(90));
+        assert_eq!(
+            retry_after_value(&later, now),
+            Some(Duration::from_secs(90))
+        );
+        // A date already past: no wait.
+        let past = httpdate::fmt_http_date(now - Duration::from_secs(90));
+        assert_eq!(retry_after_value(&past, now), Some(Duration::ZERO));
+        assert_eq!(retry_after_value("soon", now), None);
+        assert_eq!(retry_after_value("-5", now), None);
+        let _ = SystemTime::now();
+    }
+
+    #[test]
+    fn jitter_adds_at_most_a_quarter() {
+        for _ in 0..50 {
+            let waited = jitter(Duration::from_secs(4));
+            assert!(waited >= Duration::from_secs(4) && waited <= Duration::from_secs(5));
+        }
+        assert_eq!(jitter(Duration::MAX), Duration::MAX);
+    }
+
+    #[tokio::test]
+    async fn the_deadline_is_seen_inside_and_not_outside() {
+        assert_eq!(time_left(), None);
+        assert!(!out_of_time());
+        let soon = Instant::now() + Duration::from_secs(1);
+        with_deadline(soon, async {
+            assert!(time_left().unwrap() <= Duration::from_secs(1));
+            assert!(out_of_time());
+        })
+        .await;
     }
 }

@@ -15,7 +15,7 @@
 //!   { "query": "<GraphQL>", "variables": { ... } }
 //!   -> { "data": { "orders": { "nodes": [ Order, ... ], "pageInfo": { ... } } } }
 //!
-//! By date range:  orders(query: "created_at:>='...' created_at:<='...'")
+//! By date range:  orders(query: "processed_at:>='...' processed_at:<'...'")
 //! By order ID:    orders(query: "name:1001")     (the order number, e.g. #1001)
 //! Errors:         { "errors": [ { "message": "...", "extensions": { "code": "..." } } ] }
 //!
@@ -39,11 +39,16 @@ use std::{
 
 use chrono::{NaiveDate, Utc};
 use reqwest::StatusCode;
+use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
 use serde_json::{Value, json};
-use sqlx::Row;
 
-use super::{OrderList, OrderLookup, Source, day_end, day_start, ist, send, upstream, utc_text};
-use crate::{config::AppConfig, crypto, error::ApiError, state::AppState};
+use super::{
+    OrderList, OrderLookup, Source, Tenant, choose, day_start, expiry_in, http, ist, request_log,
+    seller_label, send, token_lock, upstream, utc_text,
+};
+use crate::{
+    config::AppConfig, crypto::Aad, entities::shopify_cred, error::ApiError, state::AppState,
+};
 
 const NAME: &str = "shopify";
 
@@ -51,7 +56,11 @@ const NAME: &str = "shopify";
 /// available until October 2027. Move to a newer version before then.
 const API_VERSION: &str = "2026-10";
 
-/// Upper limit of pages for one date-range request (10 orders per page).
+/// Orders per page. The query is estimated at about 5 points per order, so
+/// a page stays far below Shopify's 1000-point limit per query.
+const PAGE_SIZE: usize = 50;
+
+/// Upper limit of pages for one date-range request (2500 orders).
 const MAX_PAGES: usize = 50;
 
 /// How often a call that Shopify throttled is tried again.
@@ -115,12 +124,17 @@ impl OrdersQuery {
     /// and return what is still asked for; `None` if there is nothing left to
     /// give up (the error is then a real one).
     fn step_down_if_refused(&self, errors: &[Value]) -> Option<Protected> {
+        // Shopify refuses the buyer's name, email, phone, addresses and
+        // customer record to an app without protected customer data access.
         let refused = errors.iter().any(|error| {
+            let path = error["path"].to_string().to_lowercase();
+            let message = error["message"].as_str().unwrap_or_default().to_lowercase();
             error["extensions"]["code"].as_str() == Some("ACCESS_DENIED")
-                && (error["path"].to_string().contains("Address")
-                    || error["message"].as_str().is_some_and(|m| {
-                        m.contains("ddress") || m.contains("protected") || m.contains("approved")
-                    }))
+                && (["address", "email", "phone", "customer"]
+                    .iter()
+                    .any(|field| path.contains(field) || message.contains(field))
+                    || message.contains("protected")
+                    || message.contains("approved"))
         });
         if !refused {
             return None;
@@ -149,7 +163,9 @@ impl OrdersQuery {
 /// Whether a scope is granted. A `write_` scope includes its `read_` one
 /// (Shopify lists only write_orders when both were asked for).
 fn granted(scopes: Option<&str>, wanted: &str) -> bool {
-    let write = wanted.strip_prefix("read_").map(|rest| format!("write_{rest}"));
+    let write = wanted
+        .strip_prefix("read_")
+        .map(|rest| format!("write_{rest}"));
     scopes.is_some_and(|scopes| {
         scopes
             .split(',')
@@ -216,7 +232,7 @@ fn orders_query(scopes: Option<&str>, protected: Protected) -> String {
     const MONEY: &str = "{ shopMoney { amount currencyCode } }";
     let query = "
 query Orders($search: String!, $after: String) {
-  orders(first: 10, after: $after, query: $search, sortKey: CREATED_AT) {
+  orders(first: PAGE_SIZE, after: $after, query: $search, sortKey: PROCESSED_AT) {
     nodes {
       id
       name
@@ -299,6 +315,7 @@ query Orders($search: String!, $after: String) {
   }
 }";
     query
+        .replace("PAGE_SIZE", &PAGE_SIZE.to_string())
         .replace("MONEY", MONEY)
         .replace("PRODUCT", product)
         .replace("EXTRA", &extra)
@@ -310,40 +327,36 @@ query Orders($search: String!, $after: String) {
 
 pub async fn orders_by_date_range(
     state: &AppState,
-    user_id: &str,
+    tenant: &Tenant,
     from_date: NaiveDate,
     to_date: NaiveDate,
 ) -> Result<OrderList, ApiError> {
-    let Some(mut account) = load_account(state, user_id).await? else {
-        return Err(not_connected());
-    };
+    let mut account = load_account(state, tenant).await?;
     // The scopes on record come with the stored token, so they can be older
     // than what the store now grants (a new app version added
-    // read_all_orders). Before refusing, get a fresh token, which records
-    // the current scopes, and check again. A permanent token's scopes are
-    // not on record, so it is never refused here.
+    // read_all_orders). Before refusing, ask Shopify which scopes the app
+    // has now. That reads them with the current token: no token is renewed
+    // (a renewal would replace the refresh token on every such request). A
+    // permanent token's scopes are not on record, so it is never refused.
     if check_history_limit(&account, from_date).is_err()
         && !matches!(account.auth, Auth::PermanentToken(_))
     {
-        // Ask Shopify which scopes the app has now. This reads them with the
-        // current token: no token is renewed (a renewal would replace the
-        // refresh token on every such request).
         tracing::info!("{NAME}: checking for newly granted scopes before refusing the range");
-        let token = access_token(state, &account, false).await?;
+        let token = access_token(state, &account).await?;
         let base = api_base(&state.config, &account.shop_domain);
         if let Some(scopes) = current_scopes(&state.http_client, &base, &token).await {
-            sqlx::query("UPDATE shopify_cred SET scopes = $2 WHERE id = $1 AND user_id = $3")
-                .bind(&account.id)
-                .bind(&scopes)
-                .bind(user_id)
-                .execute(&state.db_pool)
+            shopify_cred::Entity::update_many()
+                .col_expr(shopify_cred::Column::Scopes, Expr::value(scopes.clone()))
+                .filter(shopify_cred::Column::Id.eq(&account.id))
+                .filter(shopify_cred::Column::OrgId.eq(&account.org_id))
+                .exec(&state.db)
                 .await?;
             account.scopes = Some(scopes);
         }
         check_history_limit(&account, from_date)?;
     }
 
-    let mut token = access_token(state, &account, false).await?;
+    let mut token = access_token(state, &account).await?;
     let base = api_base(&state.config, &account.shop_domain);
     let search = date_search(from_date, to_date);
     let query = OrdersQuery::new(account.scopes.as_deref());
@@ -357,6 +370,8 @@ pub async fn orders_by_date_range(
             orders,
             source: source(state),
             complete,
+            seller_id: seller_label(&account.shop_domain),
+            warnings: Vec::new(),
         }),
         Err(failure) => Err(api_error(state, &account, failure).await),
     }
@@ -364,7 +379,7 @@ pub async fn orders_by_date_range(
 
 pub async fn order_by_id(
     state: &AppState,
-    user_id: &str,
+    tenant: &Tenant,
     order_id: &str,
 ) -> Result<OrderLookup, ApiError> {
     // The ID is the order name shown in Shopify, with or without the "#".
@@ -377,11 +392,9 @@ pub async fn order_by_id(
         ));
     }
 
-    let Some(account) = load_account(state, user_id).await? else {
-        return Err(not_connected());
-    };
+    let account = load_account(state, tenant).await?;
 
-    let mut token = access_token(state, &account, false).await?;
+    let mut token = access_token(state, &account).await?;
     let base = api_base(&state.config, &account.shop_domain);
     let query = OrdersQuery::new(account.scopes.as_deref());
     let mut result = fetch_one(&state.http_client, &base, &token, &query, number).await;
@@ -393,6 +406,7 @@ pub async fn order_by_id(
         Ok(order) => Ok(OrderLookup {
             order,
             source: source(state),
+            seller_id: seller_label(&account.shop_domain),
         }),
         Err(failure) => Err(api_error(state, &account, failure).await),
     }
@@ -446,11 +460,16 @@ enum Failure {
     Api(ApiError),
 }
 
+/// Orders processed from the first day's start up to (not including) the
+/// start of the day after the last: no gap at the day's last second. By
+/// `processed_at`, the time answers give as `ordered_at` (for an order
+/// imported into Shopify it is the original order's time, not the import's).
 fn date_search(from_date: NaiveDate, to_date: NaiveDate) -> String {
+    let after_last = to_date.succ_opt().unwrap_or(to_date);
     format!(
-        "created_at:>='{}' created_at:<='{}'",
+        "processed_at:>='{}' processed_at:<'{}'",
         utc_text(day_start(from_date)),
-        utc_text(day_end(to_date))
+        utc_text(day_start(after_last))
     )
 }
 
@@ -467,6 +486,10 @@ async fn fetch_all(
     let mut after: Option<String> = None;
 
     for _ in 0..MAX_PAGES {
+        // Not enough time left for another page: answer what there is.
+        if http::out_of_time() {
+            return Ok((found, false));
+        }
         let data = graphql(http, base, token, query, search, after.as_deref()).await?;
         let orders = &data["orders"];
         if let Some(nodes) = orders["nodes"].as_array() {
@@ -583,17 +606,33 @@ async fn graphql(
             );
             continue;
         }
-        if let Some(error) = body["errors"].as_array().and_then(|errors| errors.first()) {
-            let code = error["extensions"]["code"].as_str().unwrap_or("error");
+        if let Some(errors) = body["errors"]
+            .as_array()
+            .filter(|errors| !errors.is_empty())
+        {
+            let throttled_now = errors
+                .iter()
+                .any(|error| error["extensions"]["code"].as_str() == Some("THROTTLED"));
             // Shopify allows each app a budget of query points per store,
-            // refilled every second; a short wait is enough.
-            if code == "THROTTLED" && throttled < THROTTLE_RETRIES {
-                throttled += 1;
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
+            // refilled every second; wait as long as the refill needs.
+            if throttled_now && throttled < THROTTLE_RETRIES {
+                let wait = throttle_wait(&body["extensions"]["cost"]);
+                if http::time_left().is_none_or(|left| left > wait) {
+                    throttled += 1;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
             }
-            let message = error["message"].as_str().unwrap_or("no message");
-            return Err(Failure::Api(upstream(NAME, format!("{code}: {message}"))));
+            // Every error, not only the first.
+            let messages: Vec<String> = errors
+                .iter()
+                .map(|error| {
+                    let code = error["extensions"]["code"].as_str().unwrap_or("error");
+                    let message = error["message"].as_str().unwrap_or("no message");
+                    format!("{code}: {message}")
+                })
+                .collect();
+            return Err(Failure::Api(upstream(NAME, messages.join("; "))));
         }
         if status != StatusCode::OK {
             let detail = body["errors"].as_str().unwrap_or("no message");
@@ -606,6 +645,25 @@ async fn graphql(
     }
 }
 
+/// How long until the store's query budget has refilled enough for the
+/// query, from the cost Shopify reports:
+/// `{ requestedQueryCost, throttleStatus: { currentlyAvailable, restoreRate } }`.
+/// Between half a second and ten seconds; two seconds if Shopify said nothing.
+fn throttle_wait(cost: &Value) -> Duration {
+    let requested = cost["requestedQueryCost"].as_f64();
+    let available = cost["throttleStatus"]["currentlyAvailable"].as_f64();
+    let rate = cost["throttleStatus"]["restoreRate"]
+        .as_f64()
+        .filter(|rate| *rate > 0.0);
+    match (requested, available, rate) {
+        (Some(requested), Some(available), Some(rate)) => {
+            let seconds = ((requested - available) / rate).clamp(0.5, 10.0);
+            Duration::from_secs_f64(if seconds.is_finite() { seconds } else { 2.0 })
+        }
+        _ => Duration::from_secs(2),
+    }
+}
+
 /// `true` if Shopify refused the access token (401) and a new one can be had.
 /// A stored token can stop working before its expiry: the seller reinstalled
 /// the app, or the token came from the mock.
@@ -613,22 +671,35 @@ fn rejected<T>(result: &Result<T, Failure>, account: &Account) -> bool {
     matches!(result, Err(Failure::Unauthorized)) && !matches!(account.auth, Auth::PermanentToken(_))
 }
 
-/// Drop the stored access token and get a new one from Shopify.
+/// Drop the refused access token and get a new one from Shopify.
 async fn renewed_token(state: &AppState, account: &Account) -> Result<String, ApiError> {
     tracing::warn!("{NAME}: the stored access token was rejected; getting a new one");
     clear_token(state, account).await;
-    access_token(state, account, true).await
+    fresh_token(state, account).await
 }
 
+/// Forget the access token this request was refused with, and only that one:
+/// if another request already stored a new token meanwhile, it is kept
+/// (compare-and-swap on the sealed value).
 async fn clear_token(state: &AppState, account: &Account) {
-    let cleared = sqlx::query(
-        "UPDATE shopify_cred
-            SET access_token_enc = NULL, access_token_expires_at = NULL
-          WHERE id = $1 AND access_token_expires_at IS NOT NULL",
-    )
-    .bind(&account.id)
-    .execute(&state.db_pool)
-    .await;
+    let Some(refused) = &account.sealed_access_token else {
+        return;
+    };
+    let cleared = shopify_cred::Entity::update_many()
+        .col_expr(
+            shopify_cred::Column::AccessTokenEnc,
+            Expr::value(Option::<Vec<u8>>::None),
+        )
+        .col_expr(
+            shopify_cred::Column::AccessTokenExpiresAt,
+            Expr::value(Option::<chrono::DateTime<Utc>>::None),
+        )
+        .filter(shopify_cred::Column::Id.eq(&account.id))
+        .filter(shopify_cred::Column::OrgId.eq(&account.org_id))
+        .filter(shopify_cred::Column::AccessTokenEnc.eq(refused.clone()))
+        .filter(shopify_cred::Column::AccessTokenExpiresAt.is_not_null())
+        .exec(&state.db)
+        .await;
     if let Err(err) = cleared {
         tracing::error!("{NAME}: could not clear the rejected token: {err}");
     }
@@ -684,70 +755,77 @@ enum Auth {
 /// One row of `shopify_cred`, with the secrets decrypted.
 struct Account {
     id: String,
+    org_id: String,
     shop_domain: String,
     /// The scopes the store granted, if known.
     scopes: Option<String>,
     auth: Auth,
+    /// The stored access token as sealed, to clear exactly it if refused.
+    sealed_access_token: Option<Vec<u8>>,
 }
 
-/// The user's active Shopify store, or `None` if none is connected.
-async fn load_account(state: &AppState, user_id: &str) -> Result<Option<Account>, ApiError> {
-    let row = sqlx::query(
-        "SELECT id, shop_domain, client_id, client_secret_enc, auth_status, scopes, is_mock,
-                refresh_token_enc IS NOT NULL AS oauth,
-                -- A permanent token has no expiry. A temporary token is only
-                -- handed back if it will not expire mid-request.
-                CASE WHEN access_token_expires_at IS NULL
-                       OR access_token_expires_at > now() + interval '5 minutes'
-                     THEN access_token_enc END AS access_token_enc
-           FROM shopify_cred
-          WHERE user_id = $1 AND is_active",
+const TABLE: &str = "shopify_cred";
+
+/// The organization's Shopify store this request is about.
+async fn load_account(state: &AppState, tenant: &Tenant) -> Result<Account, ApiError> {
+    let rows = shopify_cred::Entity::find()
+        .filter(shopify_cred::Column::OrgId.eq(&tenant.org_id))
+        .filter(shopify_cred::Column::IsActive.eq(true))
+        .all(&state.db)
+        .await?;
+    let row = choose(
+        NAME,
+        rows,
+        |row| seller_label(&row.shop_domain),
+        tenant.seller.as_deref(),
     )
-    .bind(user_id)
-    .fetch_optional(&state.db_pool)
-    .await?;
-    let Some(row) = row else { return Ok(None) };
+    .map_err(|err| match err {
+        ApiError::NotConnected(_) if tenant.seller.is_none() => not_connected(),
+        other => other,
+    })?;
+    request_log::set_seller(&seller_label(&row.shop_domain));
 
     // Real credentials never go to the mock, and mock ones never to Shopify.
     // Checked before anything is sent or changed.
-    match (
-        row.try_get::<bool, _>("is_mock")?,
-        state.config.shopify_mock,
-    ) {
+    match (row.is_mock, state.config.shopify_mock) {
         (false, true) => {
             return Err(ApiError::BadRequest(
-                "shopify: this user's store is connected to the real Shopify, but the server \
-                 runs with SHOPIFY_MOCK=true. Turn SHOPIFY_MOCK off to fetch its orders \
+                "shopify: this store is connected to the real Shopify, but the server runs \
+                 with SHOPIFY_MOCK=true. Turn SHOPIFY_MOCK off to fetch its orders \
                  (nothing was changed)"
                     .to_string(),
             ));
         }
         (true, false) => {
             return Err(ApiError::NotConnected(
-                "shopify: this user's store was connected to the mock Shopify only. Connect \
-                 it again with POST /api/shopify/connect"
+                "shopify: this store was connected to the mock Shopify only. Connect it \
+                 again with POST /api/shopify/connect"
                     .to_string(),
             ));
         }
         _ => {}
     }
-    if row.try_get::<String, _>("auth_status")? != "authorized" {
+    if row.auth_status != "authorized" {
         return Err(reauthorize());
     }
 
-    let key = &state.config.credential_key;
-    let access_token = match row.try_get::<Option<Vec<u8>>, _>("access_token_enc")? {
-        Some(stored) => Some(crypto::decrypt(key, &stored)?),
+    let keys = &state.config.keyring;
+    let aad = |column| Aad::new(&row.org_id, TABLE, &row.id, column);
+    // A permanent token has no expiry. A temporary token is only used if it
+    // will not expire mid-request.
+    let usable =
+        row.access_token_expires_at.is_none() || super::still_valid(row.access_token_expires_at);
+    let sealed_access_token = row.access_token_enc.clone().filter(|_| usable);
+    let access_token = match &sealed_access_token {
+        Some(sealed) => Some(keys.open(sealed, aad("access_token_enc"))?),
         None => None,
     };
-    let client_id: Option<String> = row.try_get("client_id")?;
-    let client_secret: Option<Vec<u8>> = row.try_get("client_secret_enc")?;
-    let oauth: bool = row.try_get("oauth")?;
+    let oauth = row.refresh_token_enc.is_some();
 
-    let auth = match (client_id, client_secret, access_token) {
+    let auth = match (&row.client_id, &row.client_secret_enc, access_token) {
         (Some(client_id), Some(client_secret), access_token) => Auth::ClientCredentials {
-            client_id,
-            client_secret: crypto::decrypt(key, &client_secret)?,
+            client_id: client_id.clone(),
+            client_secret: keys.open(client_secret, aad("client_secret_enc"))?,
             access_token,
         },
         (_, _, access_token) if oauth => Auth::AppInstall { access_token },
@@ -760,43 +838,62 @@ async fn load_account(state: &AppState, user_id: &str) -> Result<Option<Account>
             ));
         }
     };
-    Ok(Some(Account {
-        id: row.try_get("id")?,
-        shop_domain: row.try_get("shop_domain")?,
-        scopes: row.try_get("scopes")?,
+    Ok(Account {
+        id: row.id,
+        org_id: row.org_id,
+        shop_domain: row.shop_domain,
+        scopes: row.scopes,
         auth,
-    }))
+        sealed_access_token,
+    })
 }
 
 /// The access token to use: the stored one while it is valid, otherwise a
-/// new one from Shopify (then stored, encrypted). `renew` skips the stored one.
-async fn access_token(
-    state: &AppState,
-    account: &Account,
-    renew: bool,
-) -> Result<String, ApiError> {
-    let (client_id, client_secret) = match &account.auth {
-        Auth::PermanentToken(token) => return Ok(token.clone()),
-        Auth::AppInstall { .. } if renew => return oauth::refresh(state, &account.id).await,
-        Auth::ClientCredentials {
-            client_id,
-            client_secret,
-            ..
-        } if renew => (client_id, client_secret),
+/// new one from Shopify (then stored, sealed).
+async fn access_token(state: &AppState, account: &Account) -> Result<String, ApiError> {
+    match &account.auth {
+        Auth::PermanentToken(token) => Ok(token.clone()),
         Auth::AppInstall {
             access_token: Some(token),
         }
         | Auth::ClientCredentials {
             access_token: Some(token),
             ..
-        } => return Ok(token.clone()),
-        Auth::AppInstall { access_token: None } => return oauth::refresh(state, &account.id).await,
+        } => Ok(token.clone()),
+        _ => fresh_token(state, account).await,
+    }
+}
+
+/// A token newer than the one this request started with: one another
+/// request stored meanwhile, else a new one from Shopify. One request per
+/// store asks Shopify; the others wait for it.
+async fn fresh_token(state: &AppState, account: &Account) -> Result<String, ApiError> {
+    let (client_id, client_secret) = match &account.auth {
+        Auth::PermanentToken(token) => return Ok(token.clone()),
+        Auth::AppInstall { .. } => {
+            return oauth::refresh(state, &account.org_id, &account.id).await;
+        }
         Auth::ClientCredentials {
             client_id,
             client_secret,
             ..
         } => (client_id, client_secret),
     };
+
+    let lock = token_lock(&format!("{TABLE}:{}", account.id));
+    let _guard = lock.lock().await;
+    let aad = Aad::new(&account.org_id, TABLE, &account.id, "access_token_enc");
+    let row = shopify_cred::Entity::find_by_id(account.id.clone())
+        .filter(shopify_cred::Column::OrgId.eq(&account.org_id))
+        .one(&state.db)
+        .await?;
+    if let Some(row) = row
+        && let Some(sealed) = &row.access_token_enc
+        && super::still_valid(row.access_token_expires_at)
+        && Some(sealed) != account.sealed_access_token.as_ref()
+    {
+        return state.config.keyring.open(sealed, aad);
+    }
 
     let form = [
         ("grant_type", "client_credentials"),
@@ -826,22 +923,20 @@ async fn access_token(
         Err(oauth::TokenError::Failed(err)) => return Err(err),
     };
 
-    sqlx::query(
-        "UPDATE shopify_cred
-            SET access_token_enc = $2,
-                access_token_expires_at = now() + make_interval(secs => $3),
-                scopes = COALESCE(NULLIF($4, ''), scopes)
-          WHERE id = $1",
-    )
-    .bind(&account.id)
-    .bind(crypto::encrypt(
-        &state.config.credential_key,
-        &tokens.access_token,
-    )?)
-    .bind(tokens.expires_in.unwrap_or(86399.0))
-    .bind(&tokens.scope)
-    .execute(&state.db_pool)
-    .await?;
+    let mut update = shopify_cred::ActiveModel {
+        access_token_enc: Set(Some(state.config.keyring.seal(&tokens.access_token, aad)?)),
+        access_token_expires_at: Set(Some(expiry_in(tokens.expires_in.unwrap_or(86399.0)))),
+        ..Default::default()
+    };
+    if !tokens.scope.is_empty() {
+        update.scopes = Set(Some(tokens.scope.clone()));
+    }
+    shopify_cred::Entity::update_many()
+        .set(update)
+        .filter(shopify_cred::Column::Id.eq(&account.id))
+        .filter(shopify_cred::Column::OrgId.eq(&account.org_id))
+        .exec(&state.db)
+        .await?;
 
     Ok(tokens.access_token)
 }
@@ -849,7 +944,7 @@ async fn access_token(
 /// The error for a user with no Shopify store connected.
 fn not_connected() -> ApiError {
     ApiError::NotConnected(
-        "shopify is not connected for this user. Connect the store with \
+        "shopify is not connected for this organization. Connect the store with \
          POST /api/shopify/connect"
             .to_string(),
     )
@@ -886,7 +981,7 @@ mod tests {
         let to = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
         assert_eq!(
             date_search(from, to),
-            "created_at:>='2026-11-19T18:30:00Z' created_at:<='2026-11-21T18:29:59Z'"
+            "processed_at:>='2026-11-19T18:30:00.000Z' processed_at:<'2026-11-21T18:30:00.000Z'"
         );
     }
 
@@ -1045,6 +1140,8 @@ mod tests {
     fn account(scopes: Option<&str>) -> Account {
         Account {
             id: "s-01".to_string(),
+            org_id: "o-01".to_string(),
+            sealed_access_token: None,
             shop_domain: "my-store.myshopify.com".to_string(),
             scopes: scopes.map(str::to_string),
             auth: Auth::PermanentToken(TOKEN.to_string()),

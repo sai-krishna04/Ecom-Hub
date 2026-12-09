@@ -5,6 +5,7 @@
 
 pub mod get_orders_by_date_range;
 pub mod get_orders_by_order_id;
+pub mod sellers;
 pub mod shopify_connection;
 
 use axum::{
@@ -12,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 
-use crate::{auth, marketplace::Source, state::AppState};
+use crate::{auth, limits, marketplace::Source, state::AppState};
 
 /// The `source` field of an answer.
 fn source(source: Source) -> &'static str {
@@ -41,6 +42,17 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/orders/{order_id}", get(get_orders_by_order_id::handler))
         .route("/shopify/connect", post(shopify_connection::connect))
         .route("/shopify/status", get(shopify_connection::status))
+        .route("/sellers", get(sellers::list))
+        // Run in this order: the caller is identified, then counted against
+        // their per-minute allowance, then given a deadline.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            limits::deadline,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            limits::per_user,
+        ))
         .route_layer(middleware::from_fn_with_state(state, auth::require_auth))
 }
 

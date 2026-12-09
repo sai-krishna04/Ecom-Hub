@@ -7,7 +7,7 @@ use super::NAME;
 use crate::marketplace::order::{
     Address, CommonOrder, CommonOrderItem, Discount, Fulfillment, Location, Refund, Shipment,
     ShipmentItem, ShippingLine, Status, TaxLine, Transaction, amount, attributes, cents,
-    distinct_locations, lower, money, text, texts, utc,
+    distinct_locations, is_cash_on_delivery, lower, money, text, texts, utc,
 };
 
 pub fn to_common(order: &Value) -> CommonOrder {
@@ -164,10 +164,7 @@ fn payment_method(gateways: &[String]) -> Option<String> {
     if gateways.is_empty() {
         return None;
     }
-    let cod = gateways.iter().any(|gateway| {
-        let gateway = gateway.to_lowercase();
-        gateway.contains("cash on delivery") || gateway.contains("(cod)") || gateway == "cod"
-    });
+    let cod = gateways.iter().any(|gateway| is_cash_on_delivery(gateway));
     Some(if cod { "cod" } else { "prepaid" }.to_string())
 }
 
@@ -294,6 +291,7 @@ fn shipment(fulfillment: &Value) -> Shipment {
     let address = &location["address"];
     Shipment {
         shipment_id: text(&fulfillment["id"]),
+        invoice: None,
         name: text(&fulfillment["name"]),
         carrier: text(&tracking["company"]),
         service: None,
@@ -460,6 +458,13 @@ mod tests {
             Some("prepaid")
         );
         assert_eq!(payment_method(&["COD".to_string()]).as_deref(), Some("cod"));
+        // Indian checkout gateways that collect on delivery.
+        for gateway in ["Shiprocket COD", "GoKwik COD", "Pay on Delivery"] {
+            assert_eq!(
+                payment_method(&[gateway.to_string()]).as_deref(),
+                Some("cod")
+            );
+        }
     }
 
     #[test]
