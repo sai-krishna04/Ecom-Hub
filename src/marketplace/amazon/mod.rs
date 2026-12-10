@@ -315,11 +315,12 @@ const STOCK_PAGES: usize = 60;
 ///
 /// ```text
 /// GET /listings/2021-08-01/items/{sellerId}
-///     ?marketplaceIds=..&includedData=summaries,fulfillmentAvailability
+///     ?marketplaceIds=..&includedData=summaries,attributes,fulfillmentAvailability
 ///     &pageSize=20[&pageToken=..]  or  [&identifiers=SKU,SKU&identifiersType=SKU]
 /// -> { numberOfResults, pagination: { nextToken }, items: [ { sku, summaries:
 ///      [ { asin, itemName, status: [..] } ], fulfillmentAvailability:
-///      [ { fulfillmentChannelCode, quantity } ] } ] }
+///      [ { fulfillmentChannelCode, quantity } ], attributes: { color:
+///      [ { value } ], .. } } ] }
 /// ```
 pub async fn stock(
     state: &AppState,
@@ -374,7 +375,7 @@ pub async fn stock(
                 ("marketplaceIds", account.marketplace_ids.join(",")),
                 (
                     "includedData",
-                    "summaries,fulfillmentAvailability".to_string(),
+                    "summaries,attributes,fulfillmentAvailability".to_string(),
                 ),
                 ("pageSize", STOCK_PAGE_SIZE.to_string()),
             ];
@@ -461,6 +462,8 @@ fn stock_level(item: &Value) -> StockLevel {
         ),
         status: (!statuses.is_empty()).then(|| statuses.join(",")),
         product_id: text(&summary["asin"]),
+        colour: text(&item["attributes"]["color"][0]["value"]),
+        image: text(&summary["mainImage"]["link"]),
         locations: channels,
         ..StockLevel::default()
     }

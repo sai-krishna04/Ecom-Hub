@@ -186,7 +186,9 @@ failed delivery, a return), else the shipment furthest behind.
 `/api/stock` reads what each listing shows: SKU, title, status, marketplace
 IDs (ASIN; FSN and listing ID; Shopify product, variant and inventory item)
 and `quantity` (Amazon: the seller's own stock, not FBA; Flipkart: enabled
-locations; Shopify: "available" at the locations). Without `skus` it lists
+locations; Shopify: "available" at the locations), plus `colour` (Amazon's
+`color`, Shopify's Color option) and `image` (the main picture) where the
+marketplace gives them. Without `skus` it lists
 every listing a page at a time: while `complete` is false, ask again with
 `page` = `next_page`. Flipkart can only be asked by SKU (at most 100).
 

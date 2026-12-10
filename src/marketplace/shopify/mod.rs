@@ -747,7 +747,9 @@ query Stock($after: String, $search: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id sku title
-      product { id title status }
+      selectedOptions { name value }
+      image { url }
+      product { id title status featuredMedia { preview { image { url } } } }
       inventoryItem {
         id tracked
         inventoryLevels(first: 5) {
@@ -905,6 +907,19 @@ fn stock_level(variant: &Value) -> Option<StockLevel> {
         product_id: text(&product["id"]),
         listing_id: text(&variant["id"]),
         inventory_item_id: text(&item["id"]),
+        colour: variant["selectedOptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|option| {
+                matches!(
+                    option["name"].as_str().map(str::to_lowercase).as_deref(),
+                    Some("color" | "colour")
+                )
+            })
+            .and_then(|option| text(&option["value"])),
+        image: text(&variant["image"]["url"])
+            .or_else(|| text(&product["featuredMedia"]["preview"]["image"]["url"])),
         locations,
     })
 }

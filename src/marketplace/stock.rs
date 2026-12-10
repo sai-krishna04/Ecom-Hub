@@ -36,6 +36,12 @@ pub struct StockLevel {
     pub listing_id: Option<String>,
     /// Shopify's inventory item ID (needed to change its stock).
     pub inventory_item_id: Option<String>,
+    /// The colour the listing names, in the marketplace's words (Amazon's
+    /// `color` attribute, e.g. "Cool Matcha"). `None` where not given.
+    pub colour: Option<String>,
+    /// The listing's main picture (Amazon's main image, the Shopify
+    /// variant's image or else its product's first picture).
+    pub image: Option<String>,
     /// Where the stock is: Amazon fulfillment channels ("DEFAULT" is the
     /// seller's own), Flipkart and Shopify locations.
     pub locations: Vec<StockAtLocation>,
