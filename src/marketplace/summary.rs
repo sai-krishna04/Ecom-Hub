@@ -8,7 +8,8 @@
 //!                                 district, state, postal_code, country }
 //! currency, total_amount, total_tax
 //! items:        [ { serial_no, item_id, sku, name, uom, quantity,
-//!                   unit_price, tax, image_url } ]
+//!                   unit_price, tax, image_url,
+//!                   shipments: [ { state, quantity } ] } ]
 //! transactions: [ { transaction_id, type, amount, method, status, date } ]
 //! shipment_status
 //! shipments:    [ { shipment_id, state, status, carrier, tracking_number,
@@ -196,7 +197,24 @@ fn items(order: &Value) -> Vec<Value> {
                 "line_total": item["line_total"],
                 "tax": item["tax"],
                 "image_url": item["image_url"],
+                "shipments": item_shipments(order, &item["item_id"]),
             })
+        })
+        .collect()
+}
+
+/// Where this item's units are: the state of each shipment it is in and
+/// how many of its units that shipment holds (`quantity` null if the
+/// marketplace did not say). Empty when it is in no shipment yet.
+fn item_shipments(order: &Value, item_id: &Value) -> Vec<Value> {
+    if item_id.is_null() {
+        return Vec::new();
+    }
+    list(&order["shipments"])
+        .filter_map(|shipment| {
+            list(&shipment["items"])
+                .find(|line| &line["item_id"] == item_id)
+                .map(|line| json!({ "state": shipment["state"], "quantity": line["quantity"] }))
         })
         .collect()
 }
@@ -332,6 +350,28 @@ mod tests {
         assert_eq!(short["transactions"][0]["method"], "razorpay");
         assert!(short.get("raw").is_none());
         assert_eq!(short["shipments"], json!([]));
+    }
+
+    #[test]
+    fn each_item_says_where_its_units_are() {
+        let order = json!({
+            "items": [
+                { "item_id": "A", "quantity": 2 },
+                { "item_id": "B", "quantity": 1 },
+                { "item_id": "C", "quantity": 1 },
+            ],
+            "shipments": [
+                { "state": "delivered", "items": [{ "item_id": "A", "quantity": 1 }, { "item_id": "B", "quantity": 1 }] },
+                { "state": "returned", "items": [{ "item_id": "A", "quantity": 1 }] },
+            ],
+        });
+        let short = summary(&order);
+        assert_eq!(
+            short["items"][0]["shipments"],
+            json!([{ "state": "delivered", "quantity": 1 }, { "state": "returned", "quantity": 1 }])
+        );
+        assert_eq!(short["items"][1]["shipments"], json!([{ "state": "delivered", "quantity": 1 }]));
+        assert_eq!(short["items"][2]["shipments"], json!([]));
     }
 
     #[test]
