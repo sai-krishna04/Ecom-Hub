@@ -507,6 +507,32 @@ async fn fetch_all(
     Ok((found, false))
 }
 
+/// Ask Shopify which scopes the app holds on the store now and keep them
+/// on record. A new app version's scopes show here as soon as the store
+/// accepts it, before the token is next renewed. `None` for a permanent
+/// token or the mock store (no scopes on record), or if Shopify did not say.
+pub async fn refresh_scopes(state: &AppState, tenant: &Tenant) -> Result<Option<String>, ApiError> {
+    if state.config.shopify_mock {
+        return Ok(None);
+    }
+    let account = load_account(state, tenant).await?;
+    if matches!(account.auth, Auth::PermanentToken(_)) {
+        return Ok(None);
+    }
+    let token = access_token(state, &account).await?;
+    let base = api_base(&state.config, &account.shop_domain);
+    let Some(scopes) = current_scopes(&state.http_client, &base, &token).await else {
+        return Ok(None);
+    };
+    shopify_cred::Entity::update_many()
+        .col_expr(shopify_cred::Column::Scopes, Expr::value(scopes.clone()))
+        .filter(shopify_cred::Column::Id.eq(&account.id))
+        .filter(shopify_cred::Column::OrgId.eq(&account.org_id))
+        .exec(&state.db)
+        .await?;
+    Ok(Some(scopes))
+}
+
 /// The scopes the app holds on the store now, comma-separated, or None if
 /// Shopify did not say.
 async fn current_scopes(http: &reqwest::Client, base: &str, token: &str) -> Option<String> {

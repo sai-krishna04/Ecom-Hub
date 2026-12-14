@@ -24,7 +24,7 @@ use crate::{
     auth::AuthUser,
     entities::{shopify_cred, shopify_oauth_state},
     error::ApiError,
-    marketplace::{seller_label, shopify::oauth},
+    marketplace::{Tenant, seller_label, shopify, shopify::oauth},
     state::AppState,
 };
 
@@ -112,6 +112,22 @@ pub async fn status(
     let mut answer = match chosen {
         Some(store) => {
             let mut one = describe(store);
+            // The scopes the store grants now (a new app version's appear
+            // once the store accepts it), not only those on record.
+            if one["status"] == "authorized" {
+                let tenant = Tenant {
+                    org_id: user.org_id.clone(),
+                    user_id: user.user_id.clone(),
+                    seller: Some(store.shop_domain.clone()),
+                };
+                match shopify::refresh_scopes(&state, &tenant).await {
+                    Ok(Some(scopes)) => one["scopes"] = json!(scopes),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!("shopify status: could not read the current scopes: {error:?}");
+                    }
+                }
+            }
             // A new authorization was started but not finished.
             one["pending_shop"] = json!(pending_shop);
             one
