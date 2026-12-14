@@ -5,9 +5,10 @@
 //!   routes (`/auth/shopify/*`) count against the client's IP address. Past
 //!   the allowance the answer is 429 until the minute is over.
 //! - **A deadline** for every `/api` request (`REQUEST_DEADLINE_SECONDS`,
-//!   default 25): marketplace calls inside it stop retrying and paging in
+//!   default 90): marketplace calls inside it stop retrying and paging in
 //!   time to answer what was fetched (`complete: false`), before the caller
-//!   (Frappe waits 30 s) gives up.
+//!   (Frappe waits 100 s) gives up. A month of Flipkart orders, with their
+//!   details and returns, takes about 30 s.
 //!
 //! The whole server also has a cap on requests worked on at once and a hard
 //! timeout (see `main`).

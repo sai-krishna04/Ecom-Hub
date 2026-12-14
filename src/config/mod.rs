@@ -142,7 +142,7 @@ impl AppConfig {
                 number("DATABASE_STATEMENT_TIMEOUT_SECONDS", 15, 1..=3600)?.into(),
             ),
             request_deadline: Duration::from_secs(
-                number("REQUEST_DEADLINE_SECONDS", 25, 5..=600)?.into(),
+                number("REQUEST_DEADLINE_SECONDS", 90, 5..=600)?.into(),
             ),
             max_concurrent_requests: number("MAX_CONCURRENT_REQUESTS", 64, 1..=10_000)? as usize,
             rate_limit_per_minute: number("RATE_LIMIT_PER_MINUTE", 120, 1..=100_000)?,
